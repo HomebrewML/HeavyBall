@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "heavyball"
-description = "Compile-first PyTorch optimizer library - AdamW, Muon, SOAP/Shampoo, PSGD, Schedule-Free, and 30+ more with torch.compile fusion and composable features"
-version = "3.2.1"
+description = "GPU-first optimizers and composable tensor programs for PyTorch"
+version = "4.0.0a0"
 authors = [{ name = "HeavyBall Authors", email = "github.heavyball@nestler.sh" }]
 license = "BSD-2-Clause"
 license-files = ["LICENSE"]
@@ -16,49 +16,12 @@ classifiers = ["Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["opt-einsum>=3.4.0",
-    "torch>=2.2,<3.0",
-    "numpy>=2.3.4",
-]
-keywords = [
-    "pytorch",
-    "torch",
-    "optimizer",
-    "adam",
-    "adamw",
-    "sgd",
-    "deep-learning",
-    "machine-learning",
-    "torch-compile",
-    "triton",
-    "second-order",
-    "mixed-precision",
-    "memory-efficient",
-    "soap",
-    "muon",
-    "psgd",
-    "adopt",
-    "shampoo",
-    "schedule-free",
-    "laprop",
-    "ademamix",
-    "nadam",
-    "rmsprop",
-    "sam",
-    "preconditioning",
-    "kronecker",
-    "mars",
-    "llm-training",
-    "distributed",
-    "fsdp",
-    "ddp",
-]
+dependencies = ["torch==2.13.0", "triton==3.7.1"]
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12,<3.14"
 
 [project.optional-dependencies]
-dev = ["pre-commit", "pytest", "hypothesis", "ruff", "matplotlib", "seaborn", "pandas", "typer", "optuna", "optunahub", "gpytorch", "scikit-learn", "tqdm"]
-tuning = ["optuna", "optunahub", "gpytorch", "scikit-learn", "pandas"]
+dev = ["numpy>=2.3.4", "pre-commit", "ruff"]
 
 [project.urls]
 Homepage = "https://github.com/HomebrewML/HeavyBall"
@@ -71,13 +34,11 @@ line-length = 120
 [tool.ruff.lint]
 extend-select = ["I", "W"]
 ignore = ["E741"]
-preview = false
 
 [tool.ruff.lint.isort]
 relative-imports-order = "closest-to-furthest"
 
 [tool.ruff.format]
-preview = false
 
 [tool.setuptools.packages.find]
 include = ["heavyball*"]

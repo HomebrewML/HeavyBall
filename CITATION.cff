@@ -1,7 +1,7 @@
   cff-version: 1.2.0
   message: "If you use HeavyBall in your research, please cite it as below."
   title: HeavyBall
-  abstract: "Compile-first PyTorch optimizer library: AdamW, Muon, SOAP/Shampoo, PSGD, Schedule-Free, and 30+ more, assembled from composable transforms under torch.compile."
+  abstract: "GPU-first optimizers and composable tensor programs for PyTorch"
   type: software
   authors:
     - family-names: Nestler
@@ -11,13 +11,11 @@
   repository-code: "https://github.com/HomebrewML/HeavyBall"
   url: "https://github.com/HomebrewML/HeavyBall"
   license: BSD-2-Clause
-  version: "3.1.1"
+  version: "4.0.0a0"
   date-released: "2026-04-27"
   keywords:
     - pytorch
     - optimizer
-    - shampoo
     - soap
-    - psgd
-    - muon
-    - schedule-free
+    - truegrad
+    - snat
