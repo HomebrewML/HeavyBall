@@ -1,81 +1,33 @@
-# Pinned upstream oracles
+# Pinned outside code
 
-Each directory next to this file is a shallow clone of the upstream open-source
-implementation the Matrix uses as its accuracy oracle and speed baseline. The
-Matrix runs this code as-is; it never rewrites its math. These clones are dev-time
-dependencies of `benchmarks/matrix.py` only: nothing here is imported by the
-`heavyball` package, and nothing from here ships in a release.
+The gates compare HeavyBall against code that is not HeavyBall. `heavyball/tests/references.sh` fetches
+each at its pin into this directory; nothing here ships in a release.
 
-| directory      | upstream                             | pin     | license                                     |
-| -------------- | ------------------------------------ | ------- | ------------------------------------------- |
-| `Muon`         | https://github.com/KellerJordan/Muon         | f98f1ca | MIT                                         |
-| `SOAP`         | https://github.com/nikhilvyas/SOAP           | a1e5535 | MIT                                         |
-| `kron_torch`   | https://github.com/evanatyourservice/kron_torch | 884427c | CC-BY-4.0 (attribution)                     |
-| `schedule_free`| https://github.com/facebookresearch/schedule_free | 70785b5 | Apache-2.0                                  |
-| `psgd_torch`   | https://github.com/lixilinx/psgd_torch       | c86b1cb | none stated; dev-time oracle use only, never copied |
-
-`torch.optim.AdamW` and `torch.optim.SGD` complete the baseline set; PyTorch's
-own license terms cover them.
-
-`kron_torch` is the direct lineage of our PSGD Kron (the `PSGDKron` docstring
-cites it at a pinned commit); `psgd_torch` is Xi-Lin Li's original PSGD. QSGD and
-PSGD-LRA have no same-semantics upstream with a gradient-replay API (the original
-LRA is closure/HVP-driven), so their cells carry `accuracy_baseline: null` and
-stay on the fp64 self-oracle margin gate.
-
-## Second wave (2026-08-20)
-
-| directory | upstream | pin | license |
-| --------- | -------- | --- | ------- |
-| `adopt` | https://github.com/iShohei220/adopt | 6468572 | Apache-2.0 |
-| `ademamix-optimizer-pytorch` | https://github.com/nanowell/AdEMAMix-Optimizer-Pytorch | 0f52410 | MIT (community port; AdEMAMix is Apple's algorithm) |
-| `mars` | https://github.com/AGI-Arena/MARS | 4831e28 | Apache-2.0 |
-| `scion` | https://github.com/LIONS-EPFL/scion | f58a393 | MIT |
-
-Plus `torch.optim.NAdam` and `torch.optim.RMSprop`. This brings the upstream-compared
-compositions to 13 of 39; the rest have no same-semantics upstream and stay on the
-fp64 self-oracle gate, listed in `baselineless.jsonl`.
-
-## Third wave (2026-08-20)
-
-| directory | upstream | pin | license |
-| --------- | -------- | --- | ------- |
+| directory | what | pin | license |
+| --- | --- | --- | --- |
+| `hb32` | HeavyBall 3.2.0 from this repository's tag `v3.2.0`, as the package `heavyball32` | 24fce43 | BSD 2-Clause |
+| `hbmain` | HeavyBall 3.2.1 from this repository's tag `v3.2.1`, as the package `heavyball_main`; its `get_orthogonal_matrix_QR` is the oracle for basis refresh | 44b4bb4 | BSD 2-Clause |
+| `truegrad` | https://github.com/clashluke/truegrad | d7c458b | BSD 2-Clause |
+| `kron_torch` | https://github.com/evanatyourservice/kron_torch | 884427c | CC BY 4.0 |
+| `google-automl` | https://github.com/google/automl, `lion/lion_pytorch.py` | 6a54c87 | Apache 2.0 |
+| `mars` | https://github.com/AGI-Arena/MARS, `MARS/optimizers/mars.py` | 4831e28 | Apache 2.0 |
+| `c-optim` | https://github.com/kyleliang919/C-Optim, `c_adamw.py` | a506ee3 | MIT |
+| `pytorch_optimizer` | https://github.com/kozistr/pytorch_optimizer, its `SignSGD` | b452a0f | Apache 2.0 |
+| `adamuon` | https://github.com/Chongjie-Si/AdaMuon, `adamuon.py` | 9c1ba5b | Apache 2.0 |
+| `normuon` | https://github.com/zichongli5/NorMuon, `normuon.py` | c6989a8 | MIT |
+| `polargrad` | https://github.com/timlautk/polargrad, `polar_grad.py` | 79f3c6f | Apache 2.0 |
+| `aurora` | https://github.com/tilde-research/aurora-release, `src/aurora.py` | 12e3081 | MIT |
+| `emerging-optimizers` | https://github.com/NVIDIA-NeMo/Emerging-Optimizers, its `ObliqueAdam` and `Spel` | 02b6ec8 | Apache 2.0 |
+| `adopt` | https://github.com/iShohei220/adopt | 6468572 | Apache 2.0 |
 | `laprop-optimizer` | https://github.com/Z-T-WANG/LaProp-Optimizer | a419916 | MIT |
-| `c-optim` | https://github.com/kyleliang919/C-Optim | a506ee3 | MIT |
-| `kl-methods` | https://github.com/yorkerlin/KL-Methods | a02e622 | none stated; dev-time oracle use only |
-
-LaProp replays cleanly. C-Optim's AdamW step is a torch.compile(fullgraph=True)
-generator and crashes eager replay on torch 2.12; yorkerlin's KLOpt calls .mul_
-on a list state -- both recorded per-row as upstream failures, not hidden.
-MuonWithAuxAdam (already cloned in Muon/) remains unwired: it needs param-group
-construction our flat-params replay does not express.
-
-## Fourth wave (2026-08-20)
-
-| directory | upstream | pin | license |
-| --------- | -------- | --- | ------- |
+| `ml-ademamix` | https://github.com/apple/ml-ademamix | c3d73c0 | Apple ML |
+| `scion` | https://github.com/LIONS-EPFL/scion | f58a393 | MIT |
 | `orthograd` | https://github.com/LucasPrietoAl/grokking-at-the-edge-of-numerical-stability | 720d244 | MIT |
-| `pytorch_optimizer` | https://github.com/kozistr/pytorch_optimizer | b452a0f | Apache-2.0 |
+| `schedule_free` | https://github.com/facebookresearch/schedule_free | 70785b5 | Apache 2.0 |
+| `SOAP` | https://github.com/nikhilvyas/SOAP | a1e5535 | MIT |
+| `Muon` | https://github.com/KellerJordan/Muon | f98f1ca | MIT |
 
-OrthoGrad wraps official LaProp as its base (wrap_base machinery) for
-ortho_laprop. kozistr's AdamC covers adamc. MuonWithAuxAdam (already cloned)
-is wired via param-group construction for muon_adamw, but its step issues
-collectives: single-process replays record the PG error per row -- it is a
-distributed-cell-only upstream. Twenty-two of 39 compositions now carry an
-upstream; the remaining seventeen are our own algorithms (heavy_* family,
-hyperball, soap/muon/laprop variant compositions, LATHER, SUDS, MSAM,
-unscaled_adam, sign/ortho-order compositions) with no upstream anywhere.
-
-## Fifth wave (2026-08-20)
-
-| directory | upstream | pin | license |
-| --------- | -------- | --- | ------- |
-| `msam` | https://github.com/MarlonBecker/MSAM | 780fa4f | MIT |
-
-Official Momentum-SAM (NeurIPS 2025) covers msam. Twenty-three of 39 compared.
-
-The remaining sixteen, with provenance checked against each facade's docstring:
-heavy_* family, hyperball, unscaled_adam, LATHER, SUDS cite only
-HomebrewML/HeavyBall itself (our own algorithms); soap_nadam, soap_ademamix,
-soap_laprop, muon_laprop, laprop_ortho, sign_laprop are our own compositions
-of published parts with no combined official form.
+`heavyball/tests/oracles.py` contains independent fp64 mathematical oracles sharing zero code with
+`heavyball/`. `test_reference.py` runs HeavyBall 3.2.0 itself, `test_basis.py` runs `origin/main`'s
+basis refresh, and `test_upstream.py` runs the pinned upstream implementations above.
+`emerging-optimizers` needs `absl-py` in the dev environment.

@@ -31,8 +31,23 @@ jobs:
       - name: Install lint dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ruff
+          python -m pip install ruff==0.15.17
       - name: Ruff lint
         run: ruff check .
       - name: Ruff format check
         run: ruff format --check .
+  package:
+    needs: [pre-commit, style]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build wheel and sdist and verify package contents
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          python -m pip install --no-deps dist/*.whl
+          python -m zipfile -l dist/*.whl
+          python -m compileall -q heavyball

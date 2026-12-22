@@ -1,0 +1,126 @@
+#!/bin/bash
+# One lane of HeavyBall 4 GPU gates:
+#   bash heavyball/tests/sweep.sh contracts [names...] | contracts_fast [names...] |
+#                                 single [names...] | world4 [names...] | world4_part <tokens...>
+# Needs references/ from references.sh. Exits with the number of gates that failed.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+export PYTHONPATH="$root:$root/references/hb32:$root/references/hbmain:$root/references/truegrad:$root/references/kron_torch${PYTHONPATH:+:$PYTHONPATH}"
+failed=0
+lane_cache="$PWD/.inductor_cache"
+rm -rf "$lane_cache"
+trap 'rm -rf "$lane_cache"' EXIT
+gate() {
+  local name=$1; shift
+  echo "=== $name"
+  TORCHINDUCTOR_CACHE_DIR="$lane_cache" "$@" > "gate_$name.log" 2>&1
+  local ec=$?
+  grep -E "^(SUMMARY|FAIL|GAPS)" "gate_$name.log" || {
+    echo "NO SUMMARY (exit $ec)"
+    grep -v "^W0\|UserWarning\|return func\|^  check(\|FutureWarning" "gate_$name.log" | tail -25
+  }
+  if [ "$ec" -ne 0 ] || ! grep -q "^SUMMARY" "gate_$name.log" || grep -qE "^SUMMARY.* failed=[1-9]" "gate_$name.log"; then
+    failed=$((failed + 1))
+  fi
+}
+run_world4_token() {
+  local tok=$1
+  case "$tok" in
+    sharding) gate sharding torchrun --nproc_per_node=4 -m heavyball.tests.test_sharding;;
+    dist:*)
+      local name=${tok#dist:}
+      gate "dist_$name" torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer "$name";;
+    dist_smoke:*)
+      local name=${tok#dist_smoke:}
+      gate "dist_smoke_$name" torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer "$name" --smoke;;
+    reshard:*)
+      local name=${tok#reshard:}
+      gate "reshard_$name" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --reshard save reshard_$name && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --reshard load reshard_$name";;
+    reshard_ecc:*)
+      local name=${tok#reshard_ecc:}
+      gate "reshard_${name}_bf16ecc" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --reshard save reshard_${name}_ecc && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --reshard load reshard_${name}_ecc";;
+    stats_fsdp) gate stats_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_stats_and_summary --mesh 4;;
+    stats_hsdp) gate stats_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_stats_and_summary --mesh 2x2;;
+    observe_fsdp) gate observe_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe --mesh 4;;
+    observe_hsdp) gate observe_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe --mesh 2x2;;
+    observe_lifecycle_fsdp) gate observe_lifecycle_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe_lifecycle_dist 4;;
+    observe_lifecycle_hsdp) gate observe_lifecycle_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe_lifecycle_dist 2x2;;
+    sam_fsdp) gate sam_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_sam --mesh 4;;
+    sam_hsdp) gate sam_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_sam --mesh 2x2;;
+    *) echo "unknown world4 token: $tok" >&2; failed=$((failed + 1));;
+  esac
+}
+ALL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT AdamC UnscaledAdamW SignLaProp OrthoLaProp LaPropOrtho HyperBallAdamW Scion Muon MuonAdamW MuonLaProp SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD PSGDLRA LATHER SUDSAdamW SFAdamW MSAMLaProp Lion SignSGD MSAM AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Shampoo)
+ALL_DIST=(PSGDLRA Muon MuonAdamW MuonLaProp Scion SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD LATHER SUDSAdamW SFAdamW MSAMLaProp MSAM HyperBallAdamW AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Shampoo)
+case "${1:-}" in
+contracts)
+  names=("${@:2}")
+  [ ${#names[@]} -eq 0 ] && names=("${ALL_CONTRACTS[@]}")
+  flags=()
+  [ "${HB_CONTRACT_FAST:-0}" = "1" ] && flags+=(--fast)
+  for name in "${names[@]}"; do
+    gate "contract_$name" python3 -m heavyball.tests.contract "$name" "${flags[@]}"
+  done;;
+contracts_fast)
+  names=("${@:2}")
+  [ ${#names[@]} -eq 0 ] && names=("${ALL_CONTRACTS[@]}")
+  for name in "${names[@]}"; do
+    gate "contract_fast_$name" python3 -m heavyball.tests.contract "$name" --fast
+  done;;
+single)
+  names=("${@:2}")
+  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary closure reference basis psgd sam upstream training_tiny training_transformer_a training_transformer_b)
+  for name in "${names[@]}"; do
+    case "$name" in
+      full_step) gate full_step python3 -m heavyball.tests.test_full_step;;
+      rotation) gate rotation python3 -m heavyball.tests.test_rotation;;
+      batching) gate batching python3 -m heavyball.tests.test_batching;;
+      batching_clocks) gate batching_clocks python3 -m heavyball.tests.test_batching --part clocks;;
+      batching_bf16) gate batching_bf16 python3 -m heavyball.tests.test_batching --part bf16;;
+      amp) gate amp python3 -m heavyball.tests.test_amp;;
+      observe) gate observe python3 -m heavyball.tests.test_observe;;
+      observe_lifecycle) gate observe_lifecycle python3 -m heavyball.tests.test_observe_lifecycle;;
+      stats_and_summary) gate stats_and_summary python3 -m heavyball.tests.test_stats_and_summary;;
+      closure) gate closure python3 -m heavyball.tests.test_closure;;
+      reference) gate reference python3 -m heavyball.tests.test_reference;;
+      basis) gate basis python3 -m heavyball.tests.test_basis;;
+      psgd) gate psgd python3 -m heavyball.tests.test_psgd;;
+      sam) gate sam python3 -m heavyball.tests.test_sam;;
+      upstream) gate upstream python3 -m heavyball.tests.test_upstream;;
+      training) gate training python3 -m heavyball.tests.test_training;;
+      training_tiny) gate training_tiny python3 -m heavyball.tests.test_training --suite tiny;;
+      training_transformer) gate training_transformer python3 -m heavyball.tests.test_training --suite transformer;;
+      training_transformer_a) gate training_transformer_a python3 -m heavyball.tests.test_training --suite transformer_a;;
+      training_transformer_b) gate training_transformer_b python3 -m heavyball.tests.test_training --suite transformer_b;;
+      *) echo "unknown single gate: $name" >&2; failed=$((failed + 1));;
+    esac
+  done;;
+dist_smoke)
+  names=("${@:2}")
+  [ ${#names[@]} -eq 0 ] && names=("${ALL_DIST[@]}")
+  for name in "${names[@]}"; do
+    run_world4_token "dist_smoke:$name"
+  done;;
+world4)
+  run_world4_token sharding
+  names=("${@:2}")
+  [ ${#names[@]} -eq 0 ] && names=("${ALL_DIST[@]}")
+  for name in "${names[@]}"; do
+    run_world4_token "dist:$name"
+  done
+  for name in MuonAdamW SOAP PSGDKron QSGD SUDSAdamW; do
+    run_world4_token "reshard:$name"
+  done
+  for name in SOAP SFAdamW; do
+    run_world4_token "reshard_ecc:$name"
+  done
+  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp; do
+    run_world4_token "$tok"
+  done;;
+world4_part)
+  for tok in "${@:2}"; do
+    run_world4_token "$tok"
+  done;;
+*) echo "usage: sweep.sh contracts|contracts_fast|single|dist_smoke|world4|world4_part [args...]" >&2; exit 2;;
+esac
+exit $failed

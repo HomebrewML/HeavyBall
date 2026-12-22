@@ -1,245 +1,151 @@
-# HeavyBall
+# HeavyBall 4
 
-[![PyPI version](https://img.shields.io/pypi/v/heavyball?color=blue)][pypi] [![Downloads](https://img.shields.io/pypi/dm/heavyball)][pypi] [![License](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)][license]
+CUDA GPU-only, compile-first PyTorch optimizer library targeting `PyTorch >= 2.16.0` on `CUDA 13.5` (`cu135`).
 
-HeavyBall is an optimizer library for PyTorch where every optimizer is assembled from composable, compiled building
-blocks. It includes API-compatible replacements for `torch.optim.AdamW`, `SGD`, and `RMSprop`, alongside Muon, SOAP (
-Shampoo), PSGD (Kronecker), LATHER, ADOPT, Schedule-Free, LaProp, and others.
-
-The building blocks, over 100 functions in [`utils.py`](heavyball/utils.py), are each compiled with
-`torch.compile(fullgraph=True)` and fuse into Triton kernels. Features like MARS gradient correction,
-cautious updates, and [ECC state compression](#ecc) are implemented as chainable transforms that work as flags on any
-optimizer. DDP and FSDP are [supported](#distributed-training), with automatic repartitioning for second-order methods.
+Every optimizer is a clean chain of reusable `@transform` functions over an ordinary `torch.optim.Optimizer` — no IR, no planner/engine layer, no parameter/gradient slabs, no hand-rolled Triton kernels, no `torch._foreach_*`, and no legacy wrappers or shims. Each `step()` compiles as one `fullgraph=True, dynamic=False` graph under `max-autotune-no-cudagraphs` across all active parameter groups, with 0-d `float64` hyperparameter cells so scheduler updates never recompile.
 
 ## Quick Start
 
-```bash
-pip install heavyball
-```
-
-Requires PyTorch >= 2.2.
+Requires Linux/CUDA with `torch>=2.16.0,<3.0.0` (`cu135`).
 
 ```python
-from heavyball import AdamW
+import heavyball
 
-opt = AdamW(model.parameters(), lr=1e-3)
+opt = heavyball.AdamW(model.parameters(), lr=1e-3)
+opt = heavyball.MuonAdamW(model.parameters(), lr=2.5e-3, caution=True, mars=True, palm=True)
+opt = heavyball.SOAP(model.parameters(), lr=3e-3, storage_dtype="bfloat16+8")
+
+# Zero-allocation meta-tensor execution and state-size summary
+summary = opt.summary()
 ```
 
-```python
-from heavyball import SOAP  # Shampoo-based preconditioning
+Composable keyword options across optimizers:
+- `caution=True`, `mars=True` (`mars_gamma`), `palm=True` (`beta2_scale`)
+- `gradient_clipping` / `update_clipping`: `"l2_clip"`, `"rmsnorm_clip"`, `"trust_region_clip"`, `"a_law_compress"`, `"mu_law_compress"`, `"softsign_compress"`
+- `storage_dtype`: `"float32"` (wide compute dtype), `"bfloat16"` (stochastic rounding), or `"bfloat16+8"` (`bfloat16` + `int8` correction, 15 fraction bits; symmetric Gram covariances and orthogonal/spectral factors remain in wide dtype)
+- `gradient="snat"`, `second_moment="truegrad"` (paired with `heavyball.attach(...)` or `heavyball.observe(...)`; requesting a statistic that no active transform reads raises `ValueError`)
+- `cross_layer_sharding=True` (default; set `False` to use `AllGatherExchange`)
 
-opt = SOAP(model.parameters(), lr=3e-3)
-```
+`p.grad is None` skips a parameter cleanly; an allocated zero gradient advances it.
 
-```python
-from heavyball import LATHER  # Lie-group Adam Through Harmonic Eigenbasis Rotations
-
-opt = LATHER(model.parameters(), lr=1e-3)
-```
-
-```python
-from heavyball import Muon
-
-opt = Muon(model.parameters(), lr=0.02, ecc="bf16+8", mars=True, caution=True)
-```
+## Backward Statistics (`TrueGrad`, `SNAT`, Custom Producers), `SAM`, and `SplitOpt`
 
 ```python
-from heavyball import SplitOpt, Muon, AdamW
+# Typed producer API (call after fully_shard when using FSDP2/HSDP).
+# Under DP/FSDP2/HSDP, distributed="global" (default) uses sample-weighted TrueGrad
+# reductions and owner-sharded single-solve cross-rank SNAT via sharding.exchange_tensors.
+handle = heavyball.attach(
+    model,
+    [heavyball.TrueGrad(granularity="example", distributed="global"), heavyball.SNAT(damping=0.1, distributed="global")],
+    scaler=scaler,
+)
+# Equivalent convenience wrapper:
+# handle = heavyball.observe(model, truegrad=True, snat=0.1, scaler=scaler)
+opt = heavyball.AdamW(model.parameters(), lr=1e-3, gradient="snat", second_moment="truegrad")
+# ... forward, backward, opt.step(), opt.zero_grad()
+handle.remove()
 
-opt = SplitOpt([
-    {'params': matrices, 'optimizer': Muon, 'lr': 0.02},
-    {'params': vectors, 'optimizer': AdamW, 'lr': 1e-3},
+# SAM compiles one graph per phase (perturb, restore, inner step) and restores weights on failure.
+sam = heavyball.SAM(heavyball.MuonAdamW(model.parameters(), lr=2e-3), ball=0.05, adaptive=True)
+
+# SplitOpt composes different optimizers per parameter group.
+split = heavyball.SplitOpt([
+    {"params": matrices, "optimizer": heavyball.Muon, "lr": 2e-2},
+    {"params": vectors, "optimizer": heavyball.AdamW, "lr": 1e-3},
 ])
 ```
 
-The API matches `torch.optim`, with the same parameter groups, same `step()`/`zero_grad()` interface. See [
-`examples/`](examples/) for training scripts.
-By default, HeavyBall consumes gradients during `step()` and clears `p.grad` once it has used it. Pass
-`consume_grad=False` if your training loop needs gradients to remain attached after the optimizer step.
+Custom research statistics implement the typed `StatProducer` protocol and declare a `StatKey` read by `@transform(..., reads=(...))`.
 
-## Optimizers
+## FSDP2 / HSDP and Distributed Checkpointing
 
-The library covers first-order methods (AdamW, NAdam, RMSprop, ADOPT, LaProp, SGD), orthogonal methods (Muon),
-Shampoo-based preconditioning (SOAP and variants), PSGD with Kronecker and low-rank factorization, Schedule-Free
-training, and SAM.
+Elementwise state stays sharded as DTensors. Whole-leaf matrix preconditioners (`SOAP*`, `KLShampoo*`, `Shampoo`, `PSGD*`, `QSGD`, `LATHER`, `SUDSAdamW`, `Muon*`, `Scion`, `AdaMuon`, `NorMuon`, `PolarGrad`, `Aurora`, `SpEL`) are assigned deterministically to one owner rank via cost-balanced `all_to_all_single` functional collectives inside the compiled step (with `Shard(0)` and HSDP `Replicate(), Shard(0)` meshes spanning the world; tensor-parallel placements raise `ValueError`). `SNAT(distributed="global")` reuses the same `sharding.py` owner assignment and `exchange_tensors` / `Exchange` machinery so each shared layer's cross-rank Gram is solved once across the world.
 
-<details>
-<summary>Full list</summary>
-
-**First-order:**
-AdamW, NAdam, RMSprop, ADOPT, AdEMAMix, LaProp, SignLaProp, SGD, Scion, UnscaledAdamW, AdamC, SUDSAdamW
-
-**Schedule-Free:**
-SFAdamW
-
-Schedule-Free optimizers override `.eval()` and `.train()` to swap between training and evaluation parameter states.
-Call `opt.eval()` before validation and `opt.train()` before resuming training.
-
-**Orthogonal:**
-Muon, MuonAdamW, MuonLaProp, HyperBallAdamW, OrthoLaProp, LaPropOrtho
-
-**Shampoo-based (SOAP):**
-SOAP, SOAPNAdam, SOAPAdEMAMix, SOLP
-
-**PSGD (Kronecker):**
-PSGDKron, LATHER, PSGDPRO, QSGD
-
-**PSGD (Low-Rank):**
-PSGDLRA
-
-**SAM:**
-SAMWrapper, MSAMLaProp
-
-SAMWrapper requires a closure passed to `step()`.
-
-MSAMLaProp overrides `.eval()` and `.train()` to swap between training and evaluation parameter states.
-Call `opt.eval()` before validation and `opt.train()` before resuming training.
-
-**Meta:**
-SplitOpt
-
-</details>
-
-## Composable Features
-
-These flags compose freely. For example, `LaProp(..., ecc="bf16+8", mars=True, caution=True, palm=True)` is valid.
-They are available on all optimizers except SAMWrapper and SplitOpt, which delegate to inner optimizers.
-
-| Flag                    | Effect                                                                                                                                                                           |
-|-------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mars=True`             | Applies [MARS variance reduction](https://arxiv.org/pdf/2411.10438) via previous gradients.                                                                                      |
-| `caution=True`          | [Masks update elements](https://arxiv.org/abs/2411.16085) that disagree with the gradient direction.                                                                             |
-| `ecc="bf16+8"`          | [Compresses optimizer state](https://arxiv.org/pdf/2602.23349) to bf16 + int8 correction (3 bytes vs fp32's 4). See [ECC](#ecc).                                                 |
-| `param_ecc="bf16+8"`    | Applies the same compression to parameters.                                                                                                                                      |
-| `palm=True`             | Enables [PaLM-style beta2 scheduling](https://arxiv.org/abs/2204.02311). Only available on optimizers with beta2                                                                 |
-| `gradient_clipping=...` | Clips incoming gradients. Accepts `"l2_clip_"`, `"rmsnorm_clip_"`, `"trust_region_clip_"`, `"a_law_compress"`, `"mu_law_compress"`, `"softsign_compress"`, or a custom callable. |
-| `update_clipping=...`   | Clips outgoing updates after all transforms. Same options as `gradient_clipping`.                                                                                                |
-| `promote=True`          | Promotes gradients to fp32 before the update.                                                                                                                                    |
-| `warmup_steps=N`        | Linear learning rate warmup over N steps.                                                                                                                                        |
-
-### ECC
-
-ECC stores each optimizer state tensor as a bf16 value plus an int8 correction term (3 bytes total vs fp32's 4 bytes),
-based on the approach from [FlashOptim](https://arxiv.org/abs/2602.23349). HeavyBall integrates ECC as a composable
-flag: correction tensors are attached as attributes at call time, so any built-in optimizer handles ECC without
-per-optimizer changes.
+When loading a `torch.distributed.checkpoint` (DCP) into a fresh optimizer on live model weights, call `opt.init_state()` before `get_optimizer_state_dict(model, opt)`:
 
 ```python
-opt = AdamW(model.parameters(), lr=1e-3, ecc="bf16+8")
-opt = Muon(model.parameters(), lr=0.02, ecc="bf16+8", param_ecc="bf16+8")  # state + params
+opt.init_state()
+state = {"optimizer": get_optimizer_state_dict(model, opt)}
+dcp.load(state, checkpoint_id=path)
+set_optimizer_state_dict(model, opt, optim_state_dict=state["optimizer"])
 ```
 
-For first-order optimizers (where all state is momentum and variance), `bf16+8` gives roughly 25% state memory savings
-compared to fp32.
-For second-order methods, preconditioner matrices are not compressed, so total savings are lower. The encode and decode
-operations are fully elementwise and fuse into the compiled kernel.
+This allocates state buffers and registers lazily created `param_groups` metadata without compiling kernels or letting DCP's `_init_optim_state` invoke `step()` on trained weights (which would re-initialize `Scion` or retract `SpEL`).
 
-Available modes: `bf16+8`, `bf16+16`, `fp16+8`, `fp16+16`.
+## Exported API (47 Optimizers + 16 Core/Stats Symbols = 63 Exports)
 
-## Distributed Training
+Six non-test modules (`5,324` lines total: `__init__.py`, `elementwise.py`, `matrix.py`, `optimizer.py`, `sharding.py`, `stats.py`) plus `py.typed`:
 
-HeavyBall works with both DDP and FSDP. First-order optimizers are elementwise and operate directly on FSDP shards with
-no repartitioning. Second-order methods (Muon, SOAP, PSGD) need the full parameter to compute their update, so HeavyBall
-auto-detects FSDP-sharded parameters on the first step and repartitions them with a metadata-first `all_to_all_single`
-exchange: each weight matrix is deterministically assigned to one rank, shard metadata is exchanged up front, the owner
-reconstructs the full parameter, computes the update once, and returns the updated shards. This saves both compute and
-memory compared to DDP-style redundant updates, at the cost of communication.
+- **Elementwise & modal (18):** `AdamW`, `SGD`, `RMSprop`, `LaProp`, `NAdam`, `AdEMAMix`, `ADOPT`, `AdamC`, `UnscaledAdamW`, `SignLaProp`, `OrthoLaProp`, `LaPropOrtho`, `HyperBallAdamW`, `Lion`, `SignSGD`, `SFAdamW`, `MSAM`, `MSAMLaProp`.
+- **Orthogonal & Scion (8):** `Muon`, `MuonAdamW`, `MuonLaProp`, `Scion`, `AdaMuon`, `NorMuon`, `PolarGrad`, `Aurora`.
+- **SOAP, KL-SOAP & Shampoo (13):** `SOAP`, `KLSOAP`, `HeavySOAP`, `HeavyKLSOAP`, `SOLP`, `HeavySOLP`, `SOAPNAdam`, `HeavySOAPNAdam`, `SOAPAdEMAMix`, `HeavySOAPAdEMAMix`, `KLShampoo`, `HeavyKLShampoo`, `Shampoo`.
+- **PSGD, LATHER, SUDS & manifolds (8):** `PSGDKron`, `PSGDPRO`, `QSGD`, `PSGDLRA`, `LATHER`, `SUDSAdamW`, `Oblique`, `SpEL`.
+- **Core & stats (16):** `ExecutionSummary`, `SNAT`, `SNAT_KEY`, `TRUEGRAD`, `StatKey`, `StatProducer`, `StatsHandle`, `TrueGrad`, `attach`, `observe`, `MODE`, `SAM`, `Optimizer`, `SplitOpt`, `compile_step`, `transform`.
 
-```python
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from heavyball import Muon
+Modal optimizers (`SFAdamW`, `MSAM`, `MSAMLaProp`) require `opt.eval()` before evaluation and `opt.train()` before resuming training; calling `step()` in eval mode raises `RuntimeError`.
 
-model = FSDP(model, use_orig_params=True)  # use_orig_params required for shape detection
-opt = Muon(model.parameters(), lr=0.02)
+## Measured Performance (`RTX 3090`, `torch 2.16.0+cu135`, CUDA 13.5, `max-autotune-no-cudagraphs`)
+
+Three fresh processes per configuration with empty per-run `TORCHINDUCTOR_CACHE_DIR` (medians with `[min, max]` across 3 runs):
+
+**AdamW microbenchmark (`bench_adamw_cmp.py`, 135 leaves, 7 shapes, `float32`):**
+
+| Scale | `hb4_combo` (`µs`, cold `s`, kern) | `hbmain` (`µs`, cold `s`, kern) | `torch_foreach` (`µs`) | `torch_fused` (`µs`) | `hb4` vs `hbmain` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `SCALE=1` | `1039.1 [1033.7, 1054.2]` (`107.9s`, `17`) | `4212.6 [4187.8, 4268.3]` (`70.1s`, `27`) | `1525.6 [1516.3, 1537.8]` | `449.4 [448.4, 455.1]` | **4.05×** |
+| `SCALE=4` | `1083.0 [1062.8, 1135.5]` (`125.7s`, `17`) | `4317.5 [4297.9, 4488.6]` (`72.3s`, `27`) | `1569.0 [1564.9, 1571.6]` | `468.6 [459.9, 473.0]` | **3.99×** |
+
+**Single-GPU head-to-head (`bench_baseline.py`, `4×512`, `bfloat16`, `max_precond_dim=512` on `SOAP`/`PSGDKron`):**
+
+| Optimizer | `hb4` opt (`ms`) | `hbmain` opt (`ms`) | Speedup | `hb4` train (`ms`) | `hb4` cold `s1+s2` (`s`) | `hbmain` cold `s1+s2` (`s`) | `hb4` vs `hbmain` peak VRAM (`MB`) | `hb4` / `hbmain` graphs, breaks, kern |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `AdamW` | `0.507 [0.498, 0.511]` | `1.371 [1.359, 1.395]` | **2.70×** | `15.010` | `80.8` | `56.9` (`+42%`) | `315.3` vs `358.7` (`-12%`) | `1,0,5` / `1,0,11` |
+| `LaProp` | `0.497 [0.495, 0.498]` | `1.475 [1.442, 1.489]` | **2.97×** | `15.040` | `72.8` | `32.3` (`+126%`) | `320.3` vs `304.7` (`+5%`) | `1,0,5` / `1,0,34` |
+| `SGD` | `0.474 [0.473, 0.486]` | `1.615 [1.606, 1.627]` | **3.40×** | `14.952` | `66.8` | `27.5` (`+143%`) | `218.2` vs `226.7` (`-4%`) | `1,0,3` / `2,0,68` |
+| `SFAdamW` | `0.519 [0.512, 0.524]` | `1.996 [1.979, 2.039]` | **3.84×** | `15.081` | `68.3` | `56.3` (`+21%`) | `321.8` vs `252.2` (`+28%`) | `1,0,5` / `2,0,64` |
+| `AdEMAMix` | `0.663 [0.662, 0.663]` | `1.607 [1.605, 1.614]` | **2.42×** | `15.224` | `56.4` | `67.3` (`-16%`) | `377.9` vs `436.8` (`-14%`) | `1,0,6` / `1,0,23` |
+| `MuonAdamW` | `4.865 [4.748, 5.439]` | `6.509 [6.508, 6.735]` | **1.34×** | `16.902` | `248.9` | `144.7` (`+72%`) | `332.2` vs `226.6` (`+47%`) | `1,0,1742-1744` / `8,0,1863-1866` |
+| `SOAP` | `26.928 [26.289, 26.963]` | `27.953 [27.690, 28.015]` | **1.04×** | `30.163` | `1216.3` (`39.9+1175.9`) | `863.4` (`192.2+671.6`, `+41%`) | `706.2` vs `519.4` (`+36%`) | `3,0,1341-1347` / `33,0,1006` |
+| `PSGDKron` | `14.780 [14.753, 14.883]` | `19.070 [18.894, 19.280]` | **1.29×** | `21.592` | `1004.8` | `888.4` (`+13%`) | `486.5` vs `334.1` (`+46%`) | `1,0,851-856` / `46,5,1116-1117` |
+
+For reference on `4×512 bfloat16`, `torch_fused` `AdamW` measured `0.319 [0.318, 0.319] ms` (`14.031 ms` train, `201.7 MB`). Single-GPU `hb4` beats `origin/main` on steady-state optimizer step time across all 8 optimizers (`1.04×–3.84×`, `4.05×` on 135-leaf `AdamW`), with higher peak VRAM (`+36–47%` on `MuonAdamW`/`SOAP`/`PSGDKron`) and longer total cold compile on most optimizers (`SOAP` step 1 compiles in `39.9s` vs `192.2s`, while its step 2 preconditioner refresh compiles in `1175.9s` vs `671.6s`, yielding `1216.3s` vs `863.4s` total).
+
+**Single-GPU `bench_model.py` (`layers=12, width=1024`, `bfloat16`):**
+- `AdamW`: warm step `39.96 [39.73, 40.29] ms`, cold 1st step `265.11 [240.46, 285.82] s`, 2nd step `0.04 [0.03, 0.04] s`.
+- `MuonAdamW`: warm step `90.58 [90.20, 94.60] ms`, cold 1st step `426.93 [374.47, 488.97] s`, 2nd step `0.10 [0.09, 0.10] s`.
+
+**4-GPU `bench_dist.py` (`layers=4, side=512`, `bfloat16`, `world=4`, `4× RTX 3090`):**
+
+| Optimizer | Setting | `cross_layer_sharding=True` opt (`ms`) / peak (`MB`) | `cross_layer_sharding=False` opt (`ms`) / peak (`MB`) | Speedup / mem delta |
+| --- | --- | ---: | ---: | ---: |
+| `MuonAdamW` | `hsdp2x2` | `1.15 [1.14, 1.18]` / `18.6` | `1.63 [1.59, 1.89]` / `30.0` | **1.42×** / `-38.0%` |
+| `MuonAdamW` | `fsdp4` | `1.30 [1.28, 1.34]` / `19.6 [15.7, 19.6]` | `1.67 [1.60, 1.75]` / `30.0 [29.0, 32.0]` | **1.28×** / `-34.7%` |
+| `MuonAdamW` | `replicated` | `0.75 [0.75, 0.80]` / `20.0 [19.0, 20.0]` | `0.53 [0.48, 0.59]` / `30.0 [30.0, 31.0]` | `0.71×` / `-33.3%` |
+| `SOAP` | `hsdp2x2` | `3.00 [2.99, 3.05]` / `25.1` | `9.33 [9.12, 9.77]` / `84.0` | **3.11×** / `-70.1%` |
+| `SOAP` | `fsdp4` | `2.84 [2.83, 2.86]` / `26.1` | `9.99 [9.75, 10.04]` / `84.0` | **3.52×** / `-68.9%` |
+| `SOAP` | `replicated` | `2.84 [2.82, 2.85]` / `27.0` | `8.87 [8.61, 9.08]` / `86.0` | **3.12×** / `-68.6%` |
+
+**4-GPU global `SNAT` (`bench_dist.py --mode snat`, `layers=16, side=512`, `bfloat16`, `world=4`):**
+
+| Setting | `distributed="global"` bwd (`ms`) / solves (`rank0`/`total`) / peak (`MB`) | `distributed="local"` bwd (`ms`) / solves (`rank0`/`total`) / peak (`MB`) | Speedup / mem delta |
+| --- | ---: | ---: | ---: |
+| `hsdp2x2` | `22.90 [22.88, 23.63]` / `4`/`16` / `28.8` | `32.62 [32.48, 34.68]` / `16`/`64` / `46.8` | **1.42×** / `-38.5%` |
+| `fsdp4` | `22.76 [22.75, 23.03]` / `4`/`16` / `60.8` | `27.58 [27.52, 28.94]` / `16`/`64` / `71.8` | **1.21×** / `-15.3%` |
+
+Reuse a persistent `TORCHINDUCTOR_CACHE_DIR` across training jobs to amortize cold `max-autotune-no-cudagraphs` compilation.
+
+## Verification
+
+Run the CUDA verification suite (`113` release gates across `47` optimizer contracts, `17` single-GPU gates, and `49` world-4 distributed/reshard/stats gates):
+
+```bash
+bash heavyball/tests/references.sh
+bash heavyball/tests/all.sh
+# Or parallel 4-node release shards via ci/gpu_tests.py --tier release --nodes 4
 ```
 
-For non-FSDP sharding backends, capture the original parameter shapes before wrapping:
-
-```python
-from heavyball import SOAP, capture_param_shapes
-
-shapes = capture_param_shapes(model)
-model = your_sharding_wrapper(model)
-opt = SOAP(model.parameters(), lr=3e-3, orig_shapes=shapes)
-```
-
-## Building Custom Optimizers
-
-Every built-in optimizer is a chain of `FunctionTransform`s, an API also available for building custom optimizers.
-`Parallel` runs parallel transform paths with a merge function, which is useful for grafted optimizers or ensemble
-updates.
-
-```python
-import heavyball.chainable as C
-
-
-def graft(outputs, eps=1e-8):
-    adam_update, sgd_update = outputs
-    return [s * (a.norm() / s.norm().add(eps)) for a, s in zip(adam_update, sgd_update)]
-
-
-class GraftedAdam(C.BaseOpt):
-    def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
-                 weight_decay=0, warmup_steps=0, multi_tensor=True):
-        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
-                        warmup_steps=warmup_steps, multi_tensor=multi_tensor)
-        branch = C.Parallel(branches=[[C.scale_by_adam], [C.identity]], merge_fn=graft)
-        super().__init__(params, defaults, fns=(branch,))
-```
-
-Custom optimizers that inherit from `BaseOpt` get ECC, MARS, caution, clipping, warmup, and stochastic rounding
-automatically.
-
-Key transforms: `scale_by_adam`, `scale_by_laprop`, `scale_by_soap`, `scale_by_psgd`, `scale_by_adopt`,
-`scale_by_ademamix`, `orthogonalize_update`, `exp_avg`, `nesterov_ema`, `heavyball_momentum`, `mars`, `palm_beta2`,
-`sign`, `identity`.
-
-<details>
-<summary>How it compiles</summary>
-
-Every building block in `utils.py` is wrapped with `torch.compile(fullgraph=True)`. When one
-compiled function calls another, the inner function inlines and nested calls fuse into the same compiled graph.
-
-For fused first-order optimizers (AdamW, LaProp, ADOPT, NAdam, AdEMAMix), the entire update runs in a single compiled
-function and fuses into minimal kernels. Stochastic rounding, ECC encode/decode, weight decay, and cautious
-masking all fold into the same graph, reducing the memory traffic to a minimum. Adam without add-ons gets reduced from
-14 reads + 9 writes in O(N) kernels to 4 reads + 3 writes in one kernel, a 3x speedup.
-
-Second-order methods compile their preconditioning steps separately: Newton-Schulz iterations (Muon) and Kronecker
-factor updates (PSGD, SOAP) each compile as individual regions, while their elementwise portions still fuse. This avoids
-suboptimal code paths, at the cost of one graph break.
-
-Custom optimizers built via the chainable API inherit this behavior.
-
-</details>
-
-## Benchmarks
-
-HeavyBall includes a benchmark suite via [LightBench](https://github.com/HomebrewML/LightBench) that tests
-for silent optimizer failures across difficulty levels. Results and methodology are documented
-in [docs/benchmark.md](docs/benchmark.md).
-
-[`benchmarks/bench_release_optimizers.py`](benchmarks/bench_optimizer_step.py) measures optimizer latency, with
-AdamW step times dropping from 10.63 ms in HeavyBall 2 to 4.15 ms in HeavyBall 3.
-
-## Migrating
-
-**From 2.x** See the [3.0.0 migration guide](docs/heavyball3.md) for renamed classes, removed kwargs, and checkpoint
-conversion.
-
-**From 1.x** See the [2.0.0 migration notes](docs/heavyball2.md), then follow the 3.0.0 guide.
-
-## Contributing
-
-To contribute, fork the repository, install with `pip install -e .[dev]`, and run `pytest`.
+See [`heavyball/DESIGN.md`](heavyball/DESIGN.md) for architecture details and known limitations, and [`CHANGELOG.md`](CHANGELOG.md) for breaking changes from HeavyBall 3.x.
 
 ## License
 
-BSD-2-Clause, see [LICENSE](LICENSE).
-
-The name "HeavyBall" comes from [Polyak's heavy-ball method](https://doi.org/10.1016/0041-5553(64)90137-5), the momentum
-technique underlying most modern optimizers.
-
-[pypi]: https://pypi.org/project/heavyball/
-
-[license]: LICENSE
+BSD-2-Clause. See [`LICENSE`](LICENSE).
