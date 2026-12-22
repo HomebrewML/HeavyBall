@@ -54,9 +54,8 @@ def reference_stats(model, tok):
     Embedding uses simple_wrap, whose backward adds the squared weight where the squared gradient
     is meant (functional.py, WrapFn.backward: `a` instead of `a.grad`); RMSNorm, which the package
     predates, is checked against MulFn's formula by hand."""
-    from truegrad.functional import gather
-
     from truegrad import nn as tnn
+    from truegrad.functional import gather
 
     ref = nn.Sequential(nn.Embedding(11, 6), tnn.LayerNorm(6), tnn.Linear(6, 5), nn.Identity(), tnn.Linear(5, 3)).to(
         DEVICE, torch.float64

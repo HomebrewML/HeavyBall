@@ -76,6 +76,7 @@ preview = false
 [tool.ruff.lint.isort]
 relative-imports-order = "closest-to-furthest"
 combine-as-imports = true
+known-third-party = ["truegrad", "snat", "kron_torch", "heavyball32", "heavyball_main"]
 
 [tool.ruff.format]
 preview = false
