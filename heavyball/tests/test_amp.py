@@ -115,14 +115,12 @@ def test_observe_with_grad_scaler():
     x = torch.randn(4, 6, device=DEVICE, dtype=torch.float32)
     w = torch.randn(4, 3, device=DEVICE, dtype=torch.float32)
 
-    obs_ref = heavyball.observe(m_ref, truegrad=True, snat=damping, granularity="token", loss_reduction="sum")
+    obs_ref = heavyball.observe(m_ref, truegrad=True, snat=damping, loss_reduction="sum")
     (m_ref(x) * w).sum().backward()
     obs_ref.remove()
 
     scaler = torch.amp.GradScaler("cuda", init_scale=scale_val)
-    obs_amp = heavyball.observe(
-        m_amp, truegrad=True, snat=damping, granularity="token", loss_reduction="sum", scaler=scaler
-    )
+    obs_amp = heavyball.observe(m_amp, truegrad=True, snat=damping, loss_reduction="sum", scaler=scaler)
     scaler.scale((m_amp(x) * w).sum()).backward()
     for name, p_ref in m_ref.named_parameters():
         p_amp = m_amp.get_parameter(name)
@@ -132,7 +130,7 @@ def test_observe_with_grad_scaler():
         check(f"observe scaler unscaling {name}", tg_ok and sn_ok)
 
     # Overflow backward with observe + scaler must not raise LinAlgError, and must recover after zero_grad.
-    opt = heavyball.SGD(m_amp.parameters(), lr=1e-2, beta=0.0, gradient="snat")
+    opt = heavyball.SGD(m_amp.parameters(), lr=1e-2, beta=0.0, gradient=heavyball.SNAT_KEY)
     opt.zero_grad(set_to_none=True)
     before = [p.detach().clone() for p in m_amp.parameters()]
     crashed = False
@@ -157,7 +155,7 @@ def test_observe_with_grad_scaler():
 def test_bf16_autocast():
     model = make_model()
     obs = heavyball.observe(model, truegrad=True, snat=0.125)
-    opt = heavyball.AdamW(model.parameters(), lr=1e-2, second_moment="truegrad")
+    opt = heavyball.AdamW(model.parameters(), lr=1e-2, second_moment=heavyball.TRUEGRAD)
     x = torch.randn(4, 8, device=DEVICE)
     for _ in range(3):
         opt.zero_grad(set_to_none=True)

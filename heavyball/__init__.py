@@ -17,6 +17,7 @@ from .elementwise import (
     SignLaProp,
     SignSGD,
     UnscaledAdamW,
+    grafted,
 )
 from .matrix import (
     KLSOAP,
@@ -49,7 +50,19 @@ from .matrix import (
     SpEL,
     SUDSAdamW,
 )
-from .optimizer import MODE, SAM, ExecutionSummary, Optimizer, SplitOpt, StatKey, compile_step, transform
+from .optimizer import (
+    MODE,
+    SAM,
+    ExecutionSummary,
+    Optimizer,
+    SplitOpt,
+    StatKey,
+    compile_step,
+    decay_cells,
+    pause_observation,
+    set_param_stat,
+    transform,
+)
 from .stats import SNAT, SNAT_KEY, TRUEGRAD, StatProducer, StatsHandle, TrueGrad, attach, observe
 
 __all__ = [
@@ -71,6 +84,7 @@ __all__ = [
     "SignLaProp",
     "SignSGD",
     "UnscaledAdamW",
+    "grafted",
     "LATHER",
     "PSGDLRA",
     "PSGDPRO",
@@ -115,5 +129,8 @@ __all__ = [
     "Optimizer",
     "SplitOpt",
     "compile_step",
+    "decay_cells",
+    "pause_observation",
+    "set_param_stat",
     "transform",
 ]

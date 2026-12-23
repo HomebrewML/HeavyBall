@@ -10,11 +10,11 @@ from torch.distributed.tensor import DTensor, Partial, Shard, distribute_tensor
 
 from .elementwise import (
     Elementwise,
+    _is_palm,
     adam,
     ademamix,
     eps,
     exp_avg,
-    h_adam,
     h_beta1,
     h_beta2,
     laprop,
@@ -26,13 +26,17 @@ from .elementwise import (
     rms_update,
 )
 from .optimizer import (
+    _EMPTY_STATS,
     arguments,
     batch_view,
     checked,
+    constants_of,
     count,
     debias_cell,
+    decay_cells,
     decay_scale,
     hash_normal,
+    is_step_dependent,
     keys_of,
     leaf_col_norm,
     leaf_max,
@@ -40,10 +44,14 @@ from .optimizer import (
     leaf_norm,
     leaf_sum_dim0,
     promote,
+    reads_of,
     safe_scale,
     scalar,
     store,
     transform,
+    transport_of,
+    wide,
+    wide_of,
 )
 
 # Five-iteration Newton-Schulz coefficients for zeropower_via_newtonschulz5.
@@ -71,6 +79,28 @@ def _gram_right(x):
 
 def _ns_dtype(leaf, u):
     return torch.bfloat16 if leaf.param.dtype is torch.bfloat16 else u.dtype
+
+
+def _inner_group(group):
+    """Strip parameter-basis stat keys when passing a group into a rotated-frame inner transform."""
+    return {k: v for k, v in group.items() if k != "second_moment"} if "second_moment" in group else group
+
+
+def _factor_workspace(full_shape, state, group, keys=("left", "right", "qleft", "qright")):
+    ws = 0
+    for k in keys:
+        t = state.get(k)
+        if t is not None:
+            ws = max(ws, t.numel() * t.element_size() * 4)
+    return ws
+
+
+def _soap_cost(param, group):
+    r, c = factor_sizes(tuple(param.shape), int(group["max_precond_dim"]))
+    freq = max(int(group["precondition_frequency"]), 1)
+    rc = (r or 0) + (c or 0)
+    cubed = ((r or 0) ** 3 + (c or 0) ** 3) // freq
+    return max(param.numel(), param.numel() * rc + cubed)
 
 
 def newton_schulz(g, eps=1e-7, dtype=None):
@@ -135,10 +165,10 @@ def factor_sizes(shape, limit):
 
 
 def h_soap(group):
-    if int(group["precondition_frequency"]) < 1 or int(group["max_precond_dim"]) < 1:
-        raise ValueError("precondition_frequency and max_precond_dim must be positive")
+    count("precondition_frequency", group["precondition_frequency"])
+    count("max_precond_dim", group["max_precond_dim"])
     return {
-        "ombs": 1 - checked("shampoo_beta", group["shampoo_beta"], 0.0, 1.0, high_open=True),
+        **decay_cells("ombs", checked("shampoo_beta", group["shampoo_beta"], 0.0, 1.0, high_open=True)),
         "eps": checked("eps", group["eps"], 0.0, low_open=True),
     }
 
@@ -217,25 +247,28 @@ def accumulate(g, leaf, state, cells, kl, heavy, eigs=None):
         store(state["right"], promote(state["right"]).lerp(right, ws))
 
 
-def rotate(state, heavy, floor, moments=("exp_avg", "exp_avg_fast", "exp_avg_slow")):
-    """On a tick: refine both eigenbases and carry the first `moments` (and, with `heavy`, the RMS
-    second moment via squared-overlap transport) into the new bases."""
+def rotate(state, heavy, floor, transport=()):
+    """On a tick: refine both eigenbases and transport inner state declared in `transport`
+    (`"linear"` linearly, and `"rms"` via max-scaled squared overlaps when `heavy` is True)."""
+    items = tuple(transport.items()) if isinstance(transport, dict) else tuple(transport)
     for name, side in (("qleft", "left"), ("qright", "right")):
         if name not in state:
             continue
         old = promote(state[name])
         new = refine(promote(state[side]), old, floor.to(old.dtype))
         turn = old.mT @ new
-        for key in moments:
-            if key in state:
+        for key, kind in items:
+            if key not in state:
+                continue
+            if kind == "linear":
                 m = promote(state[key])
                 store(state[key], turn.mT @ m if name == "qleft" else m @ turn)
-        if heavy and "rms" in state:
-            r = promote(state["rms"])
-            s = r.abs().amax(dim=(-2, -1), keepdim=True)
-            v = (r / safe_scale(s)).square()
-            v = (turn.mT.square() @ v if name == "qleft" else v @ turn.square()).clamp_min(0)
-            store(state["rms"], v.sqrt() * s)
+            elif heavy and kind == "rms":
+                r = promote(state[key])
+                s = r.abs().amax(dim=(-2, -1), keepdim=True)
+                v = (r / safe_scale(s)).square()
+                v = (turn.mT.square() @ v if name == "qleft" else v @ turn.square()).clamp_min(0)
+                store(state[key], v.sqrt() * s)
         store(state[name], new)
 
 
@@ -243,34 +276,56 @@ def soap(inner, kl=False, heavy=False):
     """SOAP and its KL and Heavy variants around an inner elementwise transform: the first gradient
     seeds the factors and writes nothing; then `inner` runs in the eigenbasis with its step counted
     from the first update, the factors take the debiased EMA of the gradient's outer products, and on
-    a tick one QR power iteration refines the bases and rotates the moments along."""
+    a tick one QR power iteration refines the bases and transports state declared by `inner.transport`."""
 
     def init(param, grad, group, dtype):
+        ig = _inner_group(group)
         g, made = seed_factors(param, grad, group, dtype)
-        made.update({key: torch.zeros_like(g) for key in keys_of(inner, group)})
-        made.update(inner.init(g, g, group, dtype) if inner.init else {})
+        made.update({key: torch.zeros_like(g) for key in keys_of(inner, ig, g)})
+        made.update(inner.init(g, g, ig, dtype) if inner.init else {})
         return made
 
+    def _keys(group, param=None):
+        return ("left", "right", "qleft", "qright") + tuple(keys_of(inner, _inner_group(group), param))
+
+    def _wide(group, param=None):
+        return ("left", "right", "qleft", "qright") + tuple(wide_of(inner, _inner_group(group), param))
+
+    def _hyper(group):
+        return {**inner.hyper(_inner_group(group)), **h_soap(group)}
+
+    def _constants(group):
+        ig = _inner_group(group)
+        freq = count("precondition_frequency", group["precondition_frequency"])
+        tr = tuple(sorted(transport_of(inner, ig).items()))
+        return {**constants_of(inner, ig), "tick": group["step"] % freq == 0, "_soap_transport": tr}
+
     @transform(
-        lambda group: ("left", "right", "qleft", "qright") + tuple(keys_of(inner, group)),
-        hyper=lambda group: {**inner.hyper(group), **h_soap(group)},
+        _keys,
+        hyper=_hyper,
+        constants=_constants,
         init=init,
+        wide=_wide,
+        workspace=_factor_workspace,
+        cost=_soap_cost,
         whole=True,
         seeds=True,
+        step_dependent=lambda g: is_step_dependent(inner, _inner_group(g)),
     )
     def transformed(u, leaf, state, cells):
         g = u.flatten(2 if leaf.batched else 1)
         projected = project(g, state)
+        inner_state = {key: state[key] for key in state if key not in ("left", "right", "qleft", "qright")}
         update = inner(
             projected,
-            leaf._replace(grad=projected, clock=leaf.clock - 1),
-            {key: state[key] for key in state if key not in ("left", "right", "qleft", "qright")},
+            leaf._replace(grad=projected, clock=leaf.clock - 1, stats=_EMPTY_STATS),
+            inner_state,
             cells,
         )
         update = project(update, state, back=True)
         accumulate(g, leaf, state, cells, kl, heavy)
         if cells["tick"]:
-            rotate(state, heavy, scalar(cells, "eps", g.dtype))
+            rotate(state, heavy, scalar(cells, "eps", g.dtype), cells["_soap_transport"])
         return update.view_as(u)
 
     return transformed
@@ -292,7 +347,13 @@ def kl_shampoo(heavy=False):
         "qright",
         "exp_avg",
         hyper=lambda group: {**h_beta1(group), **h_soap(group)},
+        constants=lambda group: {
+            "tick": group["step"] % count("precondition_frequency", group["precondition_frequency"]) == 0
+        },
         init=init,
+        wide=("left", "right", "qleft", "qright"),
+        workspace=_factor_workspace,
+        cost=_soap_cost,
         whole=True,
         seeds=True,
     )
@@ -311,7 +372,7 @@ def kl_shampoo(heavy=False):
         out = project(out, state, back=True)
         accumulate(g, leaf, state, cells, True, heavy, eigs=(eig_l, eig_r))
         if cells["tick"]:
-            rotate(state, False, eps_val, moments=())
+            rotate(state, False, eps_val, transport=())
         if "left" in state and "right" in state:
             left_m, right_m = promote(state["left"]), promote(state["right"])
             lmax = left_m.abs().amax(dim=(-2, -1), keepdim=True)
@@ -431,19 +492,8 @@ class SOAPBase(Matrix):
     heavy = False
 
     def bodies(self, defaults):
-        return {"matrix": (soap(self.inner, self.kl, self.heavy),), "vector": (self.inner,)}
-
-    def constants(self, group):
-        return {"tick": group["step"] % group["precondition_frequency"] == 0}
-
-    def _leaf_cost(self, param, group, chain):
-        if not any(fn.whole for fn in chain):
-            return param.numel()
-        r, c = factor_sizes(tuple(param.shape), int(group["max_precond_dim"]))
-        freq = max(int(group["precondition_frequency"]), 1)
-        rc = (r or 0) + (c or 0)
-        cubed = ((r or 0) ** 3 + (c or 0) ** 3) // freq
-        return max(param.numel(), param.numel() * rc + cubed)
+        inner = getattr(self, "_inner", self.inner)
+        return {"matrix": (soap(inner, self.kl, self.heavy),), "vector": (inner,)}
 
 
 class SOAP(SOAPBase):
@@ -461,9 +511,11 @@ class SOAP(SOAPBase):
         weight_decay=0.01,
         precondition_frequency=2,
         max_precond_dim=2048,
+        inner=None,
         **options,
     ):
-        super().__init__(params, arguments(locals()), **options)
+        self._inner = self.inner if inner is None else inner
+        super().__init__(params, arguments(locals(), "inner"), **options)
 
 
 class KLSOAP(SOAP):
@@ -500,9 +552,11 @@ class SOAPNAdam(SOAPBase):
         precondition_frequency=2,
         max_precond_dim=2048,
         momentum_decay=4e-3,
+        inner=None,
         **options,
     ):
-        super().__init__(params, arguments(locals()), **options)
+        self._inner = self.inner if inner is None else inner
+        super().__init__(params, arguments(locals(), "inner"), **options)
 
 
 class HeavySOAPNAdam(SOAPNAdam):
@@ -529,9 +583,11 @@ class SOAPAdEMAMix(SOAPBase):
         alpha=2.0,
         beta3_warmup=None,
         alpha_warmup=None,
+        inner=None,
         **options,
     ):
-        super().__init__(params, arguments(locals()), **options)
+        self._inner = self.inner if inner is None else inner
+        super().__init__(params, arguments(locals(), "inner"), **options)
 
 
 class HeavySOAPAdEMAMix(SOAPAdEMAMix):
@@ -582,6 +638,11 @@ class Scion(Matrix):
             with torch.enable_grad():
                 loss = closure()
         for group in self.param_groups:
+            active = [p for p in group["params"] if p.grad is not None]
+            if active:
+                narrow_wide = min((wide(p.dtype) for p in active), key=lambda d: torch.finfo(d).max)
+                self.hyper(group, narrow_wide)
+        for group in self.param_groups:
             for index, param in enumerate(group["params"]):
                 if param.grad is not None and not self.state[param]:
                     scion_init(param, group["scale"], index)
@@ -590,8 +651,6 @@ class Scion(Matrix):
 
 
 # ---- PSGD Kron (arXiv:1512.04202, kron_torch and psgd_torch lineage)
-
-KRON_DIMS = 6
 
 
 def kron_diag(shape, group):
@@ -643,8 +702,6 @@ def kron_init(param, grad, group, dtype):
     shape = tuple(g.shape) or (1,)
     scale = kron_scale(g) ** (1 / len(shape))
     made = {}
-    for i in range(KRON_DIMS):
-        made[f"q{i}"] = made[f"lb{i}"] = made[f"c{i}"] = None
     for i, (size, diag) in enumerate(zip(shape, kron_diag(shape, group))):
         made[f"q{i}"] = scale * (
             torch.ones(size, dtype=dtype, device=g.device) if diag else torch.eye(size, dtype=dtype, device=g.device)
@@ -661,6 +718,26 @@ def h_kron(group):
         "lower_bound_beta": checked("lower_bound_beta", group["lower_bound_beta"], 0.0, 1.0, high_open=True),
         "dampening": checked("dampening", group["dampening"]),
     }
+
+
+def _kron_constants(group):
+    return {
+        "tick": bool(group.get("tick", True)),
+        "use_cache": bool(group.get("use_cache", False)),
+        "momentum_into_precond_update": bool(group.get("momentum_into_precond_update", True)),
+        "power_iterations": int(group.get("precond_update_power_iterations", 2)),
+    }
+
+
+def _kron_cost(param, group):
+    shape = tuple(param.shape) or (1,)
+    diags = kron_diag(shape, group)
+    prob = max(float(group.get("max_prob", 1.0)), 1e-3)
+    numel = param.numel()
+    total = numel
+    for dim, is_diag in zip(shape, diags):
+        total += numel if is_diag else int((numel * dim + dim**3) * prob)
+    return total
 
 
 def along(x, i, q, transpose=False, batch=0):
@@ -785,18 +862,28 @@ def kron_precondition(u, state, ndim, use_cache, sqrt=False):
     return u
 
 
-def kron_keys(group):
+def kron_keys(group, param=None):
+    if param is None:
+        return ()
+    ndim = max(param.ndim, 1)
     return (
-        tuple(f"q{i}" for i in range(KRON_DIMS))
-        + tuple(f"lb{i}" for i in range(KRON_DIMS))
-        + (tuple(f"c{i}" for i in range(KRON_DIMS)) if group.get("cached") else ())
+        tuple(f"q{i}" for i in range(ndim))
+        + tuple(f"lb{i}" for i in range(ndim))
+        + (tuple(f"c{i}" for i in range(ndim)) if group.get("cached") else ())
     )
 
 
 def kronecker(update, delayed=False, sqrt=False):
     """Precondition by the Kronecker product of factors' squares (or factors once when `sqrt=True`)."""
 
-    @transform(kron_keys, hyper=h_kron, init=kron_init, whole=True)
+    @transform(
+        kron_keys,
+        hyper=h_kron,
+        constants=_kron_constants,
+        init=kron_init,
+        cost=_kron_cost,
+        whole=True,
+    )
     def transformed(u, leaf, state, cells):
         ndim = u.ndim - (1 if leaf.batched else 0)
         source = u if cells["momentum_into_precond_update"] else promote(leaf.grad)
@@ -835,7 +922,7 @@ def diagonal(update, delayed=False, sqrt=False):
         if "c0" in state:
             store(state["c0"], q.square())
 
-    @transform(diag_keys, hyper=h_kron, init=diag_init)
+    @transform(diag_keys, hyper=h_kron, constants=_kron_constants, init=diag_init)
     def transformed(u, leaf, state, cells):
         if cells["tick"] and not delayed:
             whiten(u, leaf, state, cells)
@@ -874,25 +961,6 @@ class PSGDBase(Matrix):
         group["cumulative_prob"] = before + prob
         group["tick"] = int(group["cumulative_prob"]) > int(before)
         group["use_cache"] = bool(group["cached"] and prob < 0.5)
-
-    def constants(self, group):
-        return {
-            "tick": bool(group.get("tick", False)),
-            "use_cache": bool(group.get("use_cache", False)),
-            "momentum_into_precond_update": group["momentum_into_precond_update"],
-            "power_iterations": int(group["precond_update_power_iterations"]),
-        }
-
-    def _leaf_cost(self, param, group, chain):
-        if not any(fn.whole for fn in chain):
-            return param.numel()
-        shape = tuple(param.shape) or (1,)
-        diags = kron_diag(shape, group)
-        prob = max(float(group.get("max_prob", 1.0)), 1e-3)
-        cost = param.numel()
-        for dim, is_diag in zip(shape, diags):
-            cost += param.numel() if is_diag else int((param.numel() * dim + dim**3) * prob)
-        return cost
 
 
 class PSGDKron(PSGDBase):
@@ -1122,13 +1190,20 @@ def lra_update(g, leaf, state, cells, precond_u):
     store(state["V" if precond_u else "U"], V if precond_u else U)
 
 
+def _lra_cost(param, group):
+    r = group["rank"] if group.get("rank") is not None else max(1, round(math.log2(max(param.numel(), 1))))
+    return param.numel() * max(r, 1)
+
+
 def psgd_lra(delayed):
     @transform(
         "U",
         "V",
         "d",
         hyper=lambda group: {**h_kron(group), "eps": checked("eps", group["eps"], 0.0, low_open=True)},
+        constants=lambda group: {**_kron_constants(group), "precond_u": bool(group.get("precond_u", False))},
         init=lra_init,
+        cost=_lra_cost,
         whole=True,
         batchable=False,
     )
@@ -1200,9 +1275,6 @@ class PSGDLRA(PSGDBase):
         if group.get("rank") is None:
             group["rank"] = self.rank_of(group)
 
-    def _leaf_cost(self, param, group, chain):
-        return param.numel() * max(self.rank_of(group), 1)
-
     def advance(self, group):
         super().advance(group)
         if group["tick"]:
@@ -1210,20 +1282,20 @@ class PSGDLRA(PSGDBase):
         group["precond_u"] = bool(group.get("precond_step", 0) % 2)
         self.prepare(group)
 
-    def constants(self, group):
-        return {**super().constants(group), "precond_u": group.get("precond_u", False)}
+
+# ---- LATHER: Kron whitening factors with an interchangeable inner optimizer in their eigenbases
 
 
-# ---- LATHER: Kron whitening factors with Adam in their eigenbases
-
-
-def lather_init(param, grad, group, dtype):
+def lather_init(param, grad, group, dtype, inner=adam):
+    ig = _inner_group(group)
     made = kron_init(param, grad, group, dtype)
-    for i in range(KRON_DIMS):
+    ndim = max(param.ndim, 1)
+    for i in range(ndim):
         q = made.get(f"q{i}")
         made[f"b{i}"] = basis(q.T @ q) if q is not None and q.ndim == 2 else None
     g = grad.to(dtype)
-    made["exp_avg"], made["rms"] = torch.zeros_like(g), torch.zeros_like(g)
+    made.update({key: torch.zeros_like(g) for key in keys_of(inner, ig, g)})
+    made.update(inner.init(g, g, ig, dtype) if inner.init else {})
     return made
 
 
@@ -1236,9 +1308,10 @@ def lather_project(x, state, ndim, back, batch=0):
     return x
 
 
-def lather_rotate(state, ndim, floor, batch=0):
-    """One lifted QR power iteration on Q^T Q per factor (reusing `refine`), transporting the inner
-    first moment linearly and the RMS second moment via max-scaled squared-overlap transport."""
+def lather_rotate(state, ndim, floor, transport=(), batch=0):
+    """One lifted QR power iteration on Q^T Q per factor (reusing `refine`), transporting inner
+    state declared in `transport` (`"linear"` linearly and `"rms"` via squared overlaps)."""
+    items = tuple(transport.items()) if isinstance(transport, dict) else tuple(transport)
     for i in range(ndim):
         old = state.get(f"b{i}")
         if old is None:
@@ -1246,60 +1319,128 @@ def lather_rotate(state, ndim, floor, batch=0):
         q, old = promote(state[f"q{i}"]), promote(old)
         new = refine(_gram_right(q), old, floor.to(old.dtype))
         turn = old.mT @ new
-        m = promote(state["exp_avg"])
-        store(state["exp_avg"], along(m, i, turn, transpose=True, batch=batch))
-        r = promote(state["rms"])
-        leaf_dims = tuple(range(batch, r.ndim))
-        s = r.abs().amax(dim=leaf_dims, keepdim=True)
-        v = (r / safe_scale(s)).square()
-        v = along(v, i, turn.square(), transpose=True, batch=batch).clamp_min(0)
-        store(state["rms"], v.sqrt() * s)
+        for key, kind in items:
+            if key not in state:
+                continue
+            if kind == "linear":
+                m = promote(state[key])
+                store(state[key], along(m, i, turn, transpose=True, batch=batch))
+            elif kind == "rms":
+                r = promote(state[key])
+                leaf_dims = tuple(range(batch, r.ndim))
+                s = r.abs().amax(dim=leaf_dims, keepdim=True)
+                v = (r / safe_scale(s)).square()
+                v = along(v, i, turn.square(), transpose=True, batch=batch).clamp_min(0)
+                store(state[key], v.sqrt() * s)
         store(state[f"b{i}"], new)
 
 
-def lather():
+def lather(inner=adam):
+    def _keys(group, param=None):
+        ndim = max(param.ndim, 1) if param is not None else 0
+        ig = _inner_group(group)
+        return kron_keys(group, param) + tuple(f"b{i}" for i in range(ndim)) + tuple(keys_of(inner, ig, param))
+
+    def _wide(group, param=None):
+        ndim = max(param.ndim, 1) if param is not None else 0
+        ig = _inner_group(group)
+        return tuple(f"b{i}" for i in range(ndim)) + tuple(wide_of(inner, ig, param))
+
+    def _hyper(group):
+        return {**h_kron(group), **inner.hyper(_inner_group(group)), "eps": eps(group)}
+
+    def _constants(group):
+        ig = _inner_group(group)
+        tr = tuple(sorted(transport_of(inner, ig).items()))
+        return {**_kron_constants(group), **constants_of(inner, ig), "_lather_transport": tr}
+
+    def _workspace(full_shape, state, group):
+        ndim = len(full_shape) or 1
+        return _factor_workspace(full_shape, state, group, keys=tuple(f"b{i}" for i in range(ndim)))
+
+    def _init(param, grad, group, dtype):
+        return lather_init(param, grad, group, dtype, inner=inner)
+
     @transform(
-        lambda group: kron_keys(group) + tuple(f"b{i}" for i in range(KRON_DIMS)) + ("exp_avg", "rms"),
-        hyper=lambda group: {**h_kron(group), **h_adam(group), "eps": eps(group)},
-        init=lather_init,
+        _keys,
+        hyper=_hyper,
+        constants=_constants,
+        init=_init,
+        wide=_wide,
+        workspace=_workspace,
+        cost=_kron_cost,
         whole=True,
         seeds=True,
+        step_dependent=lambda g: is_step_dependent(inner, _inner_group(g)),
     )
     def transformed(u, leaf, state, cells):
         batch = 1 if leaf.batched else 0
         ndim = u.ndim - batch
+        transport = cells["_lather_transport"]
+        ndim_keys = (
+            {f"q{i}" for i in range(ndim)}
+            | {f"lb{i}" for i in range(ndim)}
+            | {f"c{i}" for i in range(ndim)}
+            | {f"b{i}" for i in range(ndim)}
+        )
+        inner_state = {k: v for k, v in state.items() if k not in ndim_keys}
         projected = lather_project(u, state, ndim, back=False, batch=batch)
-        update = adam(
+        update = inner(
             projected,
-            leaf._replace(grad=projected, clock=leaf.clock - 1),
-            {"exp_avg": state["exp_avg"], "rms": state["rms"]},
+            leaf._replace(grad=projected, clock=leaf.clock - 1, stats=_EMPTY_STATS),
+            inner_state,
             cells,
         )
         update = lather_project(update, state, ndim, back=True, batch=batch)
         if cells["tick"]:
-            source = (
-                lather_project(promote(state["exp_avg"]), state, ndim, back=True, batch=batch)
-                if cells["momentum_into_precond_update"]
-                else promote(leaf.grad)
-            )
+            if cells["momentum_into_precond_update"]:
+                linear_key = next((k for k, kind in transport if kind == "linear" and k in state), None)
+                source = (
+                    lather_project(promote(state[linear_key]), state, ndim, back=True, batch=batch)
+                    if linear_key is not None
+                    else u
+                )
+            else:
+                source = promote(leaf.grad)
             kron_update(source, leaf, state, cells, ndim)
-            lather_rotate(state, ndim, scalar(cells, "eps", u.dtype), batch=batch)
+            lather_rotate(state, ndim, scalar(cells, "eps", u.dtype), transport=transport, batch=batch)
         return update
 
     return transformed
 
 
-@transform(lambda group: keys_of(adam, group), hyper=h_adam, seeds=True)
-def seeded_adam(u, leaf, state, cells):
-    """Adam whose first step only seeds (LATHER's leaves of one dimension)."""
-    return adam(u, leaf._replace(clock=leaf.clock - 1), state, cells)
+def seeded(inner=adam):
+    """Wrap an elementwise transform so its first step only seeds (matching LATHER's 1-D leaves)."""
+
+    @transform(
+        lambda group, param=None: keys_of(inner, group, param),
+        hyper=lambda group: inner.hyper(group),
+        constants=lambda group: constants_of(inner, group),
+        init=inner.init,
+        wide=lambda group, param=None: tuple(wide_of(inner, group, param)),
+        transport=lambda group: transport_of(inner, group),
+        seeds=True,
+        step_dependent=lambda g: is_step_dependent(inner, g),
+        reads=lambda group: reads_of(inner, group),
+    )
+    def wrapped(u, leaf, state, cells):
+        return inner(u, leaf._replace(clock=leaf.clock - 1), state, cells)
+
+    return wrapped
+
+
+seeded_adam = seeded(adam)
 
 
 class LATHER(PSGDBase):
-    """LATHER: PSGD Kron whitening factors whose eigenbases carry Adam, as SOAP carries Adam in
-    Shampoo's; the first gradient seeds the factors and writes nothing."""
+    """LATHER: PSGD Kron whitening factors whose eigenbases carry an interchangeable inner optimizer
+    (Adam by default), as SOAP carries one in Shampoo's; the first gradient seeds the factors."""
 
-    matrix, vector = (lather(),), (seeded_adam,)
+    inner = staticmethod(adam)
+
+    def bodies(self, defaults):
+        inner = getattr(self, "_inner", self.inner)
+        return {"matrix": (lather(inner),), "vector": (seeded(inner),)}
 
     def __init__(
         self,
@@ -1321,14 +1462,16 @@ class LATHER(PSGDBase):
         decay=0.999,
         flat_start=1000,
         update_clipping="trust_region_clip",
+        inner=None,
         **options,
     ):
-        defaults = arguments(locals(), "update_clipping")
+        defaults = arguments(locals(), "update_clipping", "inner")
         defaults["cached"] = False
+        self._inner = self.inner if inner is None else inner
         super().__init__(params, defaults, update_clipping=update_clipping, **options)
 
 
-# ---- SUDS: Adam in the Householder eigenbasis of a rank-one Fisher estimate
+# ---- SUDS: an inner optimizer in the Householder eigenbasis of a rank-one Fisher estimate
 
 
 def _unit(v, eps=1e-12):
@@ -1336,9 +1479,13 @@ def _unit(v, eps=1e-12):
     return v / torch.where(norm > eps, norm, torch.full_like(norm, eps))
 
 
-def suds_init(param, grad, group, dtype):
+def suds_init(param, grad, group, dtype, inner=adam):
+    ig = _inner_group(group)
     g = grad.to(dtype).flatten()
-    return {"fisher": _unit(g, 1e-8), "exp_avg": torch.zeros_like(g), "rms": torch.zeros_like(g)}
+    made = {"fisher": _unit(g, 1e-8)}
+    made.update({key: torch.zeros_like(g) for key in keys_of(inner, ig, g)})
+    made.update(inner.init(g, g, ig, dtype) if inner.init else {})
+    return made
 
 
 def householder(v, eps=1e-12):
@@ -1349,25 +1496,42 @@ def householder(v, eps=1e-12):
     return _unit(e1 - v, eps)
 
 
-def suds():
+def suds(inner=adam):
+    def _keys(group, param=None):
+        return ("fisher",) + tuple(keys_of(inner, _inner_group(group), param))
+
+    def _wide(group, param=None):
+        return tuple(wide_of(inner, _inner_group(group), param))
+
+    def _hyper(group):
+        return {**inner.hyper(_inner_group(group)), "precond_lr": checked("precond_lr", group["precond_lr"])}
+
+    def _constants(group):
+        return constants_of(inner, _inner_group(group))
+
+    def _init(param, grad, group, dtype):
+        return suds_init(param, grad, group, dtype, inner=inner)
+
     @transform(
-        "fisher",
-        "exp_avg",
-        "rms",
-        hyper=lambda group: {**h_adam(group), "precond_lr": checked("precond_lr", group["precond_lr"])},
-        init=suds_init,
+        _keys,
+        hyper=_hyper,
+        constants=_constants,
+        init=_init,
+        wide=_wide,
         whole=True,
         seeds=True,
+        step_dependent=lambda g: is_step_dependent(inner, _inner_group(g)),
     )
     def transformed(u, leaf, state, cells):
         g = u.flatten(1) if leaf.batched else u.flatten()
         v = promote(state["fisher"])
         w = householder(v)
         rotated = g - 2.0 * (g * w).sum(-1, keepdim=True) * w
-        update = adam(
+        inner_state = {key: state[key] for key in state if key != "fisher"}
+        update = inner(
             rotated,
-            leaf._replace(grad=rotated, clock=leaf.clock - 1),
-            {"exp_avg": state["exp_avg"], "rms": state["rms"]},
+            leaf._replace(grad=rotated, clock=leaf.clock - 1, stats=_EMPTY_STATS),
+            inner_state,
             cells,
         )
         update = update - 2.0 * (update * w).sum(-1, keepdim=True) * w
@@ -1391,13 +1555,29 @@ def suds():
 
 
 class SUDSAdamW(Matrix):
-    """SUDSAdamW: Adam in the Householder eigenbasis of a rank-one Fisher direction tracked by Oja's
-    rule; the first gradient seeds the direction and writes nothing. Every leaf is whole."""
+    """SUDSAdamW: Adam (or an interchangeable `inner` transform) in the Householder eigenbasis of a
+    rank-one Fisher direction tracked by Oja's rule; the first gradient seeds the direction."""
 
-    matrix = vector = (suds(),)
+    inner = staticmethod(adam)
 
-    def __init__(self, params, lr=0.0025, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, precond_lr=1e-2, **options):
-        super().__init__(params, arguments(locals()), **options)
+    def bodies(self, defaults):
+        inner = getattr(self, "_inner", self.inner)
+        chain = (suds(inner),)
+        return {"matrix": chain, "vector": chain}
+
+    def __init__(
+        self,
+        params,
+        lr=0.0025,
+        betas=(0.9, 0.99),
+        eps=1e-8,
+        weight_decay=0.0,
+        precond_lr=1e-2,
+        inner=None,
+        **options,
+    ):
+        self._inner = self.inner if inner is None else inner
+        super().__init__(params, arguments(locals(), "inner"), **options)
 
     def route(self, param, group):
         return "matrix"
@@ -1406,7 +1586,7 @@ class SUDSAdamW(Matrix):
 # ---- Polar directions after a momentum: AdaMuon, NorMuon, PolarGrad and Aurora
 
 
-@transform("rms", hyper=h_beta2, whole=True)
+@transform("rms", hyper=h_beta2, transport={"rms": "rms"}, step_dependent=_is_palm, whole=True)
 def adamuon(u, leaf, state, cells):
     """AdaMuon (arXiv:2507.11005) after the momentum: the Newton-Schulz factor of the momentum's sign,
     divided by a raw EMA of its own square at beta2, rescaled to RMS 0.2."""
@@ -1425,7 +1605,7 @@ def _row_init(param, grad, group, dtype):
     return {"row_ms": grad.new_zeros((grad.to(dtype).flatten(1).shape[0], 1), dtype=dtype)}
 
 
-@transform("row_ms", hyper=h_beta2, init=_row_init, whole=True)
+@transform("row_ms", hyper=h_beta2, init=_row_init, step_dependent=_is_palm, whole=True)
 def normuon(u, leaf, state, cells):
     """NorMuon after the momentum: the Newton-Schulz factor divided by a raw EMA of its own row mean
     square, then rescaled to the factor's norm and by sqrt(max(1, rows / cols))."""
@@ -1449,12 +1629,17 @@ def polargrad(u, leaf, state, cells):
     return (factor * (factor * flat).sum(dim=(-2, -1), keepdim=True)).view_as(u)
 
 
-@transform(
-    hyper=lambda group: {
+def _h_aurora(group):
+    count("pp_iterations", group["pp_iterations"])
+    return {
         "eps": eps(group),
         "pp_beta": checked("pp_beta", group["pp_beta"], 0.0, 1.0, low_open=True),
-        "pp_iterations": count("pp_iterations", group["pp_iterations"]),
-    },
+    }
+
+
+@transform(
+    hyper=_h_aurora,
+    constants=lambda group: {"pp_iterations": count("pp_iterations", group["pp_iterations"])},
     whole=True,
 )
 def aurora(u, leaf, state, cells):
@@ -1466,7 +1651,7 @@ def aurora(u, leaf, state, cells):
     if rows <= cols:
         out = newton_schulz(flat, dtype=ns_dtype)
     else:
-        eps_val, beta, rounds = (
+        eps_val, b_val, rounds = (
             scalar(cells, "eps", flat.dtype),
             scalar(cells, "pp_beta", flat.dtype),
             cells["pp_iterations"],
@@ -1478,7 +1663,7 @@ def aurora(u, leaf, state, cells):
             out = newton_schulz(scale * flat, dtype=ns_dtype)
             if k < rounds - 1:
                 row_sq = out.square().sum(-1, keepdim=True).clamp_min(eps_val * eps_val)
-                scale = scale * (target / row_sq).pow(beta)
+                scale = scale * (target / row_sq).pow(b_val)
     return (out * max(1.0, rows / cols) ** 0.5).view_as(u)
 
 
@@ -1559,6 +1744,11 @@ def spectral(x, vectors, values, side):
     )
 
 
+def _shampoo_constants(group):
+    frequency = count("precondition_frequency", group["precondition_frequency"])
+    return {"tick": group["step"] % frequency == 1 % frequency}
+
+
 @transform(
     "left",
     "leftvec",
@@ -1567,7 +1757,13 @@ def spectral(x, vectors, values, side):
     "rightvec",
     "rightval",
     hyper=lambda group: {"eps": eps(group), **h_shampoo(group)},
+    constants=_shampoo_constants,
     init=shampoo_init,
+    wide=("left", "leftvec", "leftval", "right", "rightvec", "rightval"),
+    workspace=lambda fs, st, g: _factor_workspace(
+        fs, st, g, keys=("left", "right", "leftvec", "rightvec", "leftval", "rightval")
+    ),
+    cost=_soap_cost,
     whole=True,
 )
 def shampoo(u, leaf, state, cells):
@@ -1641,9 +1837,6 @@ class Aurora(Matrix):
     ):
         super().__init__(params, arguments(locals()), **options)
 
-    def constants(self, group):
-        return {"pp_iterations": count("pp_iterations", group["pp_iterations"])}
-
 
 class Oblique(Matrix):
     """Oblique: AdamW's update made tangent to each column's sphere of the flattened leaf, then
@@ -1683,16 +1876,3 @@ class Shampoo(Matrix):
         **options,
     ):
         super().__init__(params, arguments(locals()), **options)
-
-    def constants(self, group):
-        frequency = count("precondition_frequency", group["precondition_frequency"])
-        return {"tick": group["step"] % frequency == 1 % frequency}
-
-    def _leaf_cost(self, param, group, chain):
-        if not any(fn.whole for fn in chain):
-            return param.numel()
-        r, c = factor_sizes(tuple(param.shape), int(group["max_precond_dim"]))
-        freq = max(int(group["precondition_frequency"]), 1)
-        rc = (r or 0) + (c or 0)
-        cubed = ((r or 0) ** 3 + (c or 0) ** 3) // freq
-        return max(param.numel(), param.numel() * rc + cubed)

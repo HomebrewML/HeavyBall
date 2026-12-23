@@ -174,12 +174,12 @@ def main():
         ("SpEL", lambda m: heavyball.SpEL(m.parameters(), lr=2e-2)),
         (
             "TrueGrad_AdamW",
-            lambda m: heavyball.AdamW(m.parameters(), lr=3e-2, second_moment="truegrad"),
+            lambda m: heavyball.AdamW(m.parameters(), lr=3e-2, second_moment=heavyball.TRUEGRAD),
             {"observe_kw": {"truegrad": True, "snat": None}},
         ),
         (
             "SNAT_SGD",
-            lambda m: heavyball.SGD(m.parameters(), lr=1e-3, beta=0.0, gradient="snat"),
+            lambda m: heavyball.SGD(m.parameters(), lr=1e-3, beta=0.0, gradient=heavyball.SNAT_KEY),
             {"observe_kw": {"truegrad": False, "snat": 0.1}},
         ),
         ("SAM_MuonAdamW", lambda m: heavyball.MuonAdamW(m.parameters(), lr=2e-2), {"sam": True}),
@@ -216,12 +216,12 @@ def main():
         ("Transformer_PSGDKron", lambda m: heavyball.PSGDKron(m.parameters(), lr=3e-3), tf_kw),
         (
             "Transformer_TrueGrad_AdamW",
-            lambda m: heavyball.AdamW(m.parameters(), lr=3e-3, second_moment="truegrad"),
+            lambda m: heavyball.AdamW(m.parameters(), lr=3e-3, second_moment=heavyball.TRUEGRAD),
             {**tf_kw, "observe_kw": {"truegrad": True, "snat": None}},
         ),
         (
             "Transformer_SNAT_SGD",
-            lambda m: heavyball.SGD(m.parameters(), lr=1e-3, beta=0.0, gradient="snat"),
+            lambda m: heavyball.SGD(m.parameters(), lr=1e-3, beta=0.0, gradient=heavyball.SNAT_KEY),
             {**tf_kw, "observe_kw": {"truegrad": False, "snat": 0.1}},
         ),
     ]

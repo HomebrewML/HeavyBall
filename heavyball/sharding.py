@@ -43,6 +43,13 @@ class Layout:
         holders = self.holders[shard]
         return owner if owner in holders else next(r for r in holders if self.coords[r] == self.coords[owner])
 
+    def group_members(self, member_rank: int) -> tuple[int, ...]:
+        """Global ranks sharing `member_rank`'s shard group, ordered by shard index."""
+        if self.replicated:
+            return (member_rank,)
+        coord = self.coords[member_rank]
+        return tuple(next(r for r in holders if self.coords[r] == coord) for holders in self.holders)
+
 
 def layout(param: Tensor) -> Layout:
     shape = tuple(param.shape) or (1,)
@@ -109,14 +116,28 @@ def exchange_tensors(
 
 class Exchange:
     """Owner-based cross-layer exchange: each whole leaf is gathered to one owner rank via
-    `all_to_all_single` (grouped deterministically by dtype) and its update is scattered back."""
+    `all_to_all_single` (grouped deterministically by dtype) and its update is scattered back.
+    When `group` and `members` are given, communication stays strictly inside those ranks."""
 
-    def __init__(self, layouts: Sequence[Layout], leaf_owners: Sequence[int]) -> None:
+    def __init__(
+        self,
+        layouts: Sequence[Layout],
+        leaf_owners: Sequence[int],
+        *,
+        group: str | None = None,
+        members: Sequence[int] | None = None,
+    ) -> None:
         self.layouts = tuple(layouts)
         self.owners = tuple(leaf_owners)
         self.rank = rank()
         self.world = world()
-        self.group = dist.group.WORLD.group_name if dist.is_initialized() else None
+        self.members = tuple(range(self.world)) if members is None else tuple(members)
+        self.pos = {r: i for i, r in enumerate(self.members)}
+        self.my_pos = self.pos[self.rank]
+        if group is not None:
+            self.group: str | None = group
+        else:
+            self.group = dist.group.WORLD.group_name if dist.is_initialized() else None
         pull: dict[tuple[int, int], list[tuple[int, int]]] = {}
         push: dict[tuple[int, int], list[tuple[int, int]]] = {}
         for leaf, (lay, owner) in enumerate(zip(self.layouts, self.owners)):
@@ -125,10 +146,10 @@ class Exchange:
                     continue
                 source = lay.source(shard, owner)
                 if source != owner:
-                    pull.setdefault((source, owner), []).append((leaf, shard))
+                    pull.setdefault((self.pos[source], self.pos[owner]), []).append((leaf, shard))
                 for holder in holders:
-                    if holder != owner:
-                        push.setdefault((owner, holder), []).append((leaf, shard))
+                    if holder != owner and holder in self.pos:
+                        push.setdefault((self.pos[owner], self.pos[holder]), []).append((leaf, shard))
         self.pull = self._table(pull)
         self.push = self._table(push)
 
@@ -139,8 +160,9 @@ class Exchange:
     def _table(
         self, routes: dict[tuple[int, int], list[tuple[int, int]]]
     ) -> tuple[list[list[tuple[int, int]]], list[list[tuple[int, int]]], bool]:
-        send = [routes.get((self.rank, d), []) for d in range(self.world)]
-        recv = [routes.get((s, self.rank), []) for s in range(self.world)]
+        n = len(self.members)
+        send = [routes.get((self.my_pos, d), []) for d in range(n)]
+        recv = [routes.get((s, self.my_pos), []) for s in range(n)]
         return (send, recv, bool(routes))
 
     def _exchange(
@@ -205,6 +227,58 @@ class Exchange:
             else:
                 shards.append(torch.empty(locals[leaf].shape, dtype=dtypes[leaf], device=device))
         return shards
+
+
+class ShardExchange:
+    """Shard-group-scoped cross-layer exchange (`cross_layer_sharding="shard"`): balances whole leaves
+    strictly within each parameter's `shard_group`, avoiding inter-replica communication under HSDP."""
+
+    def __init__(self, layouts: Sequence[Layout], leaf_owners: Sequence[int]) -> None:
+        self.layouts = tuple(layouts)
+        self.owners = tuple(leaf_owners)
+        self.rank = rank()
+        self._replicated: list[int] = []
+        grouped: dict[str, list[int]] = {}
+        for i, lay in enumerate(self.layouts):
+            if lay.replicated or lay.shard_group is None:
+                self._replicated.append(i)
+            else:
+                grouped.setdefault(lay.shard_group, []).append(i)
+        self._groups: list[tuple[list[int], Exchange]] = []
+        for sg in sorted(grouped):
+            idxs = grouped[sg]
+            sub_layouts = [self.layouts[i] for i in idxs]
+            sub_owners = [self.owners[i] for i in idxs]
+            members = sub_layouts[0].group_members(self.rank)
+            self._groups.append((idxs, Exchange(sub_layouts, sub_owners, group=sg, members=members)))
+
+    def gather(self, locals: Sequence[Tensor], dtypes: Sequence[torch.dtype] | None = None) -> list[Tensor | None]:
+        dtypes = [t.dtype for t in locals] if dtypes is None else list(dtypes)
+        out: list[Tensor | None] = [None] * len(self.layouts)
+        for i in self._replicated:
+            out[i] = locals[i].to(dtypes[i])
+        for idxs, ex in self._groups:
+            sub = ex.gather([locals[i] for i in idxs], [dtypes[i] for i in idxs])
+            for i, full in zip(idxs, sub):
+                out[i] = full
+        return out
+
+    def scatter(
+        self, fulls: Sequence[Tensor | None], locals: Sequence[Tensor], dtypes: Sequence[torch.dtype] | None = None
+    ) -> list[Tensor]:
+        dtypes = [t.dtype for t in locals] if dtypes is None else list(dtypes)
+        out: list[Tensor | None] = [None] * len(self.layouts)
+        for i in self._replicated:
+            out[i] = fulls[i].to(dtypes[i])
+        for idxs, ex in self._groups:
+            sub = ex.scatter(
+                [fulls[i] for i in idxs],
+                [locals[i] for i in idxs],
+                [dtypes[i] for i in idxs],
+            )
+            for i, shard in zip(idxs, sub):
+                out[i] = shard
+        return out  # type: ignore[return-value]
 
 
 class AllGatherExchange:

@@ -99,11 +99,23 @@ def reference_snat(samples, damping):
 
 def statistics_against_package():
     model, tok = build(), tokens()
-    handle = observe(model, granularity="token", loss_reduction="sum")
+    handle = observe(model, loss_reduction="sum")
     loss(model(tok), tok).backward()
+    batch = tok.shape[0]
     for key, expected in reference_stats(build(), tok).items():
         actual = model.get_parameter(key).sum_grad_squared
-        check(f"sum_grad_squared {key} equals truegrad", actual is not None and close(actual, expected))
+        # truegrad's MulFn/AddFn multiply by batch size; EinsumFn/GatherFn do not.
+        # HeavyBall's exact per-site definition s = sum_s a_s^2 matches truegrad directly on
+        # weight/embedding Gather/Einsum and truegrad / B on AddFn/MulFn.
+        ref = expected / batch if key in ("1.weight", "1.bias", "2.bias", "4.bias") else expected
+        check(f"sum_grad_squared {key} equals exact per-site truegrad", actual is not None and close(actual, ref))
+    # Cross-check every parameter independently against torch.func vmap(grad).
+    samples = per_sample_gradients(build(), tok)
+    for name, param in model.named_parameters():
+        check(
+            f"sum_grad_squared {name} equals vmap(grad)^2 sum",
+            close(param.sum_grad_squared, samples[name].square().sum(0)),
+        )
     probe = build()
     probe_out = probe[3](probe[2](probe[1](probe[0](tok))))
     probe_out.retain_grad()
@@ -111,15 +123,15 @@ def statistics_against_package():
     normalized = torch.nn.functional.rms_norm(
         probe[2](probe[1](probe[0](tok))), model[3].normalized_shape, eps=model[3].eps
     ).detach()
-    expected = (probe_out.grad * normalized).square().reshape(-1, 5).sum(0) * tok.shape[0]
-    check("sum_grad_squared 3.weight equals MulFn formula", close(model[3].weight.sum_grad_squared, expected))
+    expected = (probe_out.grad * normalized).square().reshape(-1, 5).sum(0)
+    check("sum_grad_squared 3.weight equals exact RMSNorm formula", close(model[3].weight.sum_grad_squared, expected))
     handle.remove()
     return model
 
 
 def direction_against_reference():
     model, tok = build(), tokens(3)
-    handle = observe(model, truegrad=False, snat=1e-4, granularity="token", loss_reduction="sum")
+    handle = observe(model, truegrad=False, snat=1e-4, loss_reduction="sum")
     loss(model(tok), tok).backward()
     handle.remove()
     samples = per_sample_gradients(model, tok)
@@ -131,7 +143,7 @@ def direction_against_reference():
 def accumulation(model):
     tok = tokens(2)
     first = {name: p.sum_grad_squared.clone() for name, p in model.named_parameters()}
-    handle = observe(model, granularity="token", loss_reduction="sum")
+    handle = observe(model, loss_reduction="sum")
     out = model(tok)
     loss(out, tok).backward(retain_graph=True)
     second = {name: p.sum_grad_squared.clone() for name, p in model.named_parameters()}
@@ -151,7 +163,7 @@ def accumulation(model):
         ),
     )
     handle.remove()
-    handle = observe(model, truegrad=False, snat=1e-3, granularity="token", loss_reduction="sum")
+    handle = observe(model, truegrad=False, snat=1e-3, loss_reduction="sum")
     y = torch.randn(4, 6, device=DEVICE, dtype=torch.float64)
     for p in model.parameters():
         p.snat = None
@@ -174,9 +186,9 @@ def backends_against_references():
     from truegrad.optim import TGAdamW
 
     model, twin = build(), build()
-    handle = observe(model, granularity="token", loss_reduction="sum")
+    handle = observe(model, loss_reduction="sum")
     hyper = dict(lr=0.05, betas=(0.8, 0.9), eps=1e-6, weight_decay=0.02)
-    ours = heavyball.AdamW(model.parameters(), second_moment="truegrad", **hyper)
+    ours = heavyball.AdamW(model.parameters(), second_moment=heavyball.TRUEGRAD, **hyper)
     theirs = TGAdamW(
         twin.parameters(), lr=hyper["lr"], betas=(0.8, 0.9, 0.9), eps=hyper["eps"], weight_decay=0.0, graft=True
     )
@@ -193,7 +205,7 @@ def backends_against_references():
         ours.zero_grad()
         theirs.zero_grad()
     check(
-        "AdamW second_moment=truegrad equals truegrad.optim.TGAdamW (graft, decay applied alike)",
+        "AdamW second_moment=TRUEGRAD equals truegrad.optim.TGAdamW (graft, decay applied alike)",
         all(close(p, q, 1e-9) for p, q in zip(model.parameters(), twin.parameters())),
     )
     handle.remove()
@@ -204,8 +216,10 @@ def backends_against_references():
         (heavyball.RMSprop, TGRMSProp, dict(betas=(0.5, 0.9)), dict(betas=(0.9, 0.9))),
     ):
         model, twin = build(), build()
-        handle = observe(model, granularity="token", loss_reduction="sum")
-        ours = ours_cls(model.parameters(), lr=0.05, eps=1e-6, weight_decay=0.02, second_moment="truegrad", **ours_kw)
+        handle = observe(model, loss_reduction="sum")
+        ours = ours_cls(
+            model.parameters(), lr=0.05, eps=1e-6, weight_decay=0.02, second_moment=heavyball.TRUEGRAD, **ours_kw
+        )
         theirs = theirs_cls(twin.parameters(), lr=0.05, eps=1e-6, weight_decay=0.0, graft=True, **theirs_kw)
         for step in range(3):
             t = tokens(70 + step)
@@ -220,13 +234,13 @@ def backends_against_references():
             ours.zero_grad()
             theirs.zero_grad()
         check(
-            f"{ours_cls.__name__} second_moment=truegrad equals truegrad.optim.{theirs_cls.__name__}",
+            f"{ours_cls.__name__} second_moment=TRUEGRAD equals truegrad.optim.{theirs_cls.__name__}",
             all(close(p, q, 1e-9) for p, q in zip(model.parameters(), twin.parameters())),
         )
         handle.remove()
     model, twin = build(), build()
-    handle = observe(model, truegrad=False, snat=1e-4, granularity="token", loss_reduction="sum")
-    opt = heavyball.SGD(model.parameters(), lr=0.1, beta=0.0, weight_decay=0.03, gradient="snat")
+    handle = observe(model, truegrad=False, snat=1e-4, loss_reduction="sum")
+    opt = heavyball.SGD(model.parameters(), lr=0.1, beta=0.0, weight_decay=0.03, gradient=heavyball.SNAT_KEY)
     for step in range(2):
         t = tokens(60 + step)
         loss(model(t), t).backward()
@@ -237,13 +251,13 @@ def backends_against_references():
             for name, q in twin.named_parameters():
                 q.copy_(q * (1 - 0.1 * 0.03) - 0.1 * reference_snat(samples[name], 1e-4))
     check(
-        "SGD gradient=snat equals the reference snat step",
+        "SGD gradient=SNAT_KEY equals the reference snat step",
         all(close(p, q, 1e-9) for p, q in zip(model.parameters(), twin.parameters())),
     )
     handle.remove()
     model, twin = build(), build()
-    handle = observe(model, truegrad=False, snat=1e-4, granularity="token", loss_reduction="sum")
-    ours = heavyball.SUDSAdamW(model.parameters(), lr=0.05, weight_decay=0.02, gradient="snat")
+    handle = observe(model, truegrad=False, snat=1e-4, loss_reduction="sum")
+    ours = heavyball.SUDSAdamW(model.parameters(), lr=0.05, weight_decay=0.02, gradient=heavyball.SNAT_KEY)
     theirs = heavyball.SUDSAdamW(twin.parameters(), lr=0.05, weight_decay=0.02)
     for step in range(3):
         t = tokens(70 + step)
@@ -261,14 +275,14 @@ def backends_against_references():
     if max(gaps.values()) > 1e-7:
         print("GAPS", gaps)
     check(
-        "SUDSAdamW gradient=snat equals SUDSAdamW fed the reference direction, whole leaves seeded from it",
+        "SUDSAdamW gradient=SNAT_KEY equals SUDSAdamW fed the reference direction, whole leaves seeded from it",
         max(gaps.values()) <= 1e-7,
     )
     handle.remove()
 
 
 def convolutions():
-    """Conv1d and Conv2d against truegrad.nn.Conv1d and Conv2d, and their SNAT factors against torch.func."""
+    """Conv1d and Conv2d against exact per-site truegrad (ConvNdFn / B) and dense Linear equivalence."""
     from truegrad import nn as tnn
 
     torch.manual_seed(11)
@@ -280,18 +294,19 @@ def convolutions():
         theirs = theirs_cls(4, 5, 3, stride=2, padding=1).to(DEVICE, torch.float64)
         theirs.load_state_dict(mine.state_dict())
         x = torch.randn(shape, device=DEVICE, dtype=torch.float64)
-        handle = observe(mine, snat=1e-4, granularity="token", loss_reduction="sum")
+        handle = observe(mine, snat=1e-4, loss_reduction="sum")
         out = mine(x)
         weights = torch.linspace(-1, 1, out.numel(), device=DEVICE, dtype=torch.float64).view_as(out)
         (out * weights).sum().backward()
         (theirs(x) * weights).sum().backward()
+        batch = shape[0]
         check(
-            f"conv{dim}d weight statistic equals truegrad",
-            close(mine.weight.sum_grad_squared, theirs.weight.sum_grad_squared),
+            f"conv{dim}d weight statistic equals exact per-site truegrad",
+            close(mine.weight.sum_grad_squared, theirs.weight.sum_grad_squared / batch),
         )
         check(
-            f"conv{dim}d bias statistic equals truegrad",
-            close(mine.bias.sum_grad_squared, theirs.bias.sum_grad_squared),
+            f"conv{dim}d bias statistic equals exact per-site truegrad",
+            close(mine.bias.sum_grad_squared, theirs.bias.sum_grad_squared / batch),
         )
         handle.remove()
     conv = nn.Conv2d(4, 5, (7, 6)).to(DEVICE, torch.float64)
@@ -302,14 +317,17 @@ def convolutions():
     x = torch.randn(3, 4, 7, 6, device=DEVICE, dtype=torch.float64)
     weights = torch.linspace(-1, 1, 15, device=DEVICE, dtype=torch.float64)
     handles = (
-        observe(conv, snat=1e-4, granularity="token", loss_reduction="sum"),
-        observe(dense, snat=1e-4, granularity="token", loss_reduction="sum"),
+        observe(conv, snat=1e-4, loss_reduction="sum"),
+        observe(dense, snat=1e-4, loss_reduction="sum"),
     )
     (conv(x).view(3, 5) * weights.view(3, 5)).sum().backward()
     (dense(x.flatten(1)) * weights.view(3, 5)).sum().backward()
     check(
-        "conv2d snat direction equals the dense direction on unfolded patches",
-        close(conv.weight.snat.flatten(1), dense.weight.snat) and close(conv.bias.snat, dense.bias.snat),
+        "conv2d truegrad and snat equal dense Linear exactly (no batch factor bug)",
+        close(conv.weight.sum_grad_squared.flatten(1), dense.weight.sum_grad_squared)
+        and close(conv.bias.sum_grad_squared, dense.bias.sum_grad_squared)
+        and close(conv.weight.snat.flatten(1), dense.weight.snat)
+        and close(conv.bias.snat, dense.bias.snat),
     )
     for handle in handles:
         handle.remove()
@@ -322,7 +340,7 @@ def clearing(model):
     opt.zero_grad(set_to_none=True)
     cleared = all(p.sum_grad_squared is None and p.grad is None for p in model.parameters())
     check("zero_grad clears the observations", zeroed and cleared)
-    handle = observe(model, granularity="token", loss_reduction="sum")
+    handle = observe(model, loss_reduction="sum")
     handle.remove()
     tok = tokens(4)
     loss(model(tok), tok).backward()
@@ -338,14 +356,14 @@ def mesh_rows(mesh_shape):
     # Compute single-process references before init_process_group so no collectives run on singles.
     singles = [build(7) for _ in range(world)]
     for r, single in enumerate(singles):
-        observe(single, snat=1e-4, granularity="token", distributed="local", loss_reduction="sum")
+        observe(single, snat=1e-4, distributed="local", loss_reduction="sum")
         t = tokens(10 + r)
         loss(single(t), t).backward()
     dist.init_process_group("nccl")
     model = build(7)
     names = ("replicate", "shard") if len(mesh_shape) == 2 else ("shard",)
     fully_shard(model, mesh=init_device_mesh("cuda", mesh_shape, mesh_dim_names=names))
-    observe(model, snat=1e-4, granularity="token", distributed="local", loss_reduction="sum")
+    observe(model, snat=1e-4, distributed="local", loss_reduction="sum")
     tok = tokens(10 + rank)
     loss(model(tok), tok).backward()
     ok = True

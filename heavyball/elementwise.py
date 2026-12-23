@@ -9,29 +9,39 @@ import torch
 from torch.distributed.tensor import DTensor
 
 from .optimizer import (
-    TRUEGRAD,
     Optimizer,
     Stored,
     arguments,
     batch_view,
     checked,
+    constants_of,
+    count,
     debias_cell,
+    decay_cells,
+    decay_from_omb,
     decay_scale,
+    is_step_dependent,
+    keys_of,
     leaf_max,
     leaf_norm,
     leaf_sum,
     local,
     promote,
+    reads_of,
+    resolve_stat_key,
     safe_scale,
     scalar,
     store,
     transform,
+    transport_of,
+    wide_of,
 )
 
 
-def beta(group, index, count=2):
+def beta(group, index, count_vals=2):
     values = tuple(group["betas"]) if "betas" in group else (group["beta"], 0.0)
-    if len(values) != count:
+    allowed = (count_vals,) if isinstance(count_vals, int) else count_vals
+    if len(values) not in allowed:
         raise ValueError(f"invalid betas={group['betas']!r}")
     return checked("betas", values[index], 0.0, 1.0, high_open=True)
 
@@ -44,20 +54,51 @@ def half_life(b):
     return math.log(0.5) / math.log(b + 1e-8) - 1
 
 
-def h_beta1(group):
-    return {"beta1": beta(group, 0), "omb1": 1 - beta(group, 0)}
+def h_beta1(group, count_vals=2):
+    b1 = beta(group, 0, count_vals)
+    return {"beta1": b1, **decay_cells("omb1", b1)}
 
 
-def h_beta2(group):
-    return {"omb2": 1 - beta(group, 1), "eps": eps(group)}
+def h_beta2(group, count_vals=2):
+    if group.get("palm"):
+        scale = checked("beta2_scale", group["beta2_scale"], 0.0, 1.0, low_open=True)
+        omb2 = max(group.get("step", 0), 1) ** -scale
+    else:
+        omb2 = 1.0 - beta(group, 1, count_vals)
+    return {**decay_from_omb("omb2", omb2), "eps": eps(group)}
 
 
 def h_adam(group):
     return {**h_beta1(group), **h_beta2(group)}
 
 
-def truegrad(*base, true="true_rms"):
-    return lambda group: base + ((true,) if group.get("second_moment") == "truegrad" else ())
+def _sm_key(group):
+    return resolve_stat_key(group.get("second_moment"))
+
+
+def _sm_reads(group):
+    sk = _sm_key(group)
+    return (sk,) if sk is not None else ()
+
+
+def _sm_consts(group):
+    return {"_sm": _sm_key(group), "_graft": bool(group.get("graft", True))}
+
+
+def _sm_graft(group):
+    return _sm_key(group) is not None and bool(group.get("graft", True))
+
+
+def _sm_keys(*base, extra=("true_rms",)):
+    return lambda group: base + (extra if _sm_graft(group) else ())
+
+
+def _sm_transport(base, extra):
+    return lambda group: {**base, **(extra if _sm_graft(group) else {})}
+
+
+def _is_palm(group):
+    return bool(group.get("palm"))
 
 
 def rms_update(rms, g, weight):
@@ -70,14 +111,113 @@ def graft(magnitude, direction, leaf, floor=1e-6):
     return direction * (leaf_norm(magnitude, leaf) / leaf_norm(direction, leaf).clamp_min(floor))
 
 
-@transform("momentum", hyper=h_beta1)
+def _as_chain(spec):
+    return (spec,) if callable(spec) else tuple(spec)
+
+
+def grafted(magnitude, direction, *, floor=1e-6):
+    """Compose two transforms (or transform sequences) into one grafted update: direction scaled to
+    magnitude's leaf-wide L2 norm. State keys are namespaced as `mag.<idx>.<k>` and `dir.<idx>.<k>`."""
+    mag_chain = _as_chain(magnitude)
+    dir_chain = _as_chain(direction)
+    if not mag_chain or not dir_chain:
+        raise ValueError("grafted requires non-empty magnitude and direction transforms")
+    all_fns = mag_chain + dir_chain
+    if any(fn.applies for fn in all_fns):
+        raise ValueError("grafted transforms must return directions, not applies=True")
+    checked("floor", floor, 0.0)
+
+    def _keys(group, param=None):
+        return tuple(f"mag.{i}.{k}" for i, fn in enumerate(mag_chain) for k in keys_of(fn, group, param)) + tuple(
+            f"dir.{i}.{k}" for i, fn in enumerate(dir_chain) for k in keys_of(fn, group, param)
+        )
+
+    def _wide(group, param=None):
+        return tuple(f"mag.{i}.{k}" for i, fn in enumerate(mag_chain) for k in wide_of(fn, group, param)) + tuple(
+            f"dir.{i}.{k}" for i, fn in enumerate(dir_chain) for k in wide_of(fn, group, param)
+        )
+
+    def _transport(group):
+        out = {}
+        for prefix, sub in (("mag.", mag_chain), ("dir.", dir_chain)):
+            for i, fn in enumerate(sub):
+                for k, kind in transport_of(fn, group).items():
+                    out[f"{prefix}{i}.{k}"] = kind
+        return out
+
+    def _hyper(group):
+        cells = {}
+        for fn in all_fns:
+            for name, value in fn.hyper(group).items():
+                if name in cells and cells[name] != value:
+                    raise ValueError(f"grafted transforms disagree on {name}")
+                cells[name] = value
+        return cells
+
+    def _constants(group):
+        consts = {}
+        for fn in all_fns:
+            for name, value in constants_of(fn, group).items():
+                if name in consts and consts[name] != value:
+                    raise ValueError(f"grafted transforms disagree on constant {name!r}")
+                consts[name] = value
+        return consts
+
+    def _init(param, grad, group, dtype):
+        made = {}
+        for prefix, sub in (("mag.", mag_chain), ("dir.", dir_chain)):
+            for i, fn in enumerate(sub):
+                sub_made = fn.init(param, grad, group, dtype) if fn.init else {}
+                for k in keys_of(fn, group, param):
+                    made[f"{prefix}{i}.{k}"] = sub_made[k] if k in sub_made else torch.zeros_like(param, dtype=dtype)
+        return made
+
+    def _reads(group):
+        seen = []
+        for fn in all_fns:
+            for sk in reads_of(fn, group):
+                if sk not in seen:
+                    seen.append(sk)
+        return tuple(seen)
+
+    def _run_sub(sub, prefix, u_in, leaf, state, cells):
+        cur = u_in
+        for i, fn in enumerate(sub):
+            tag = f"{prefix}{i}."
+            sub_st = {k[len(tag) :]: v for k, v in state.items() if k.startswith(tag)}
+            cur = fn(cur, leaf, sub_st, cells)
+        return cur
+
+    @transform(
+        _keys,
+        hyper=_hyper,
+        constants=_constants,
+        init=_init,
+        wide=_wide,
+        transport=_transport,
+        whole=any(fn.whole for fn in all_fns),
+        seeds=any(fn.seeds for fn in all_fns),
+        parameter=any(fn.parameter for fn in all_fns),
+        batchable=all(fn.batchable for fn in all_fns),
+        step_dependent=lambda g: any(is_step_dependent(fn, g) for fn in all_fns),
+        reads=_reads,
+    )
+    def combined(u, leaf, state, cells):
+        mag_u = _run_sub(mag_chain, "mag.", u, leaf, state, cells)
+        dir_u = _run_sub(dir_chain, "dir.", u, leaf, state, cells)
+        return graft(mag_u, dir_u, leaf, floor=floor)
+
+    return combined
+
+
+@transform("momentum", hyper=h_beta1, transport={"momentum": "linear"})
 def momentum(u, leaf, state, cells):
     v = promote(state["momentum"]) * scalar(cells, "beta1", u.dtype) + u
     store(state["momentum"], v)
     return v
 
 
-@transform("momentum", hyper=h_beta1)
+@transform("momentum", hyper=h_beta1, transport={"momentum": "linear"})
 def nesterov_momentum(u, leaf, state, cells):
     beta1 = scalar(cells, "beta1", u.dtype)
     v = promote(state["momentum"]) * beta1 + u
@@ -85,24 +225,31 @@ def nesterov_momentum(u, leaf, state, cells):
     return u + v * beta1
 
 
-@transform("exp_avg", hyper=h_beta1)
+@transform("exp_avg", hyper=h_beta1, transport={"exp_avg": "linear"})
 def exp_avg(u, leaf, state, cells):
     m = promote(state["exp_avg"]).lerp(u, scalar(cells, "omb1", u.dtype))
     store(state["exp_avg"], m)
     return m
 
 
-@transform("exp_avg", hyper=h_beta1)
+@transform("exp_avg", hyper=h_beta1, transport={"exp_avg": "linear"})
 def nesterov_ema(u, leaf, state, cells):
     m = promote(state["exp_avg"]).lerp(u, scalar(cells, "omb1", u.dtype))
     store(state["exp_avg"], m)
     return u + m
 
 
-@transform(truegrad("exp_avg", "rms"), hyper=h_adam, reads=(TRUEGRAD,))
+@transform(
+    _sm_keys("exp_avg", "rms"),
+    hyper=h_adam,
+    constants=_sm_consts,
+    transport=_sm_transport({"exp_avg": "linear", "rms": "rms"}, {"true_rms": "rms"}),
+    step_dependent=_is_palm,
+    reads=_sm_reads,
+)
 def adam(u, leaf, state, cells):
-    """Debiased moments; with a TrueGrad statistic the direction comes from the true second moment and
-    the norm from the ordinary one, as truegrad.optim.TGAdamW grafts by default."""
+    """Debiased moments; with a `second_moment` stat plugin, grafts the stat-driven direction onto
+    the ordinary norm by default (`graft=True`) or replaces the second moment directly (`graft=False`)."""
     dtype = u.dtype
     eps_val = scalar(cells, "eps", dtype)
     w1_raw = debias_cell(leaf.clock, "omb1", cells, dtype)
@@ -110,89 +257,191 @@ def adam(u, leaf, state, cells):
     w1 = batch_view(w1_raw, u)
     w2 = batch_view(w2_raw, u)
     m = promote(state["exp_avg"]).lerp(u, w1)
-    rms = rms_update(promote(state["rms"]), u, w2)
     store(state["exp_avg"], m)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = rms_update(promote(state["rms"]), u, w2)
+        store(state["rms"], rms)
+        return m / rms.clamp_min(eps_val)
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = rms_update(promote(state["rms"]), sm_rms, w2)
+        store(state["rms"], rms)
+        return m / rms.clamp_min(eps_val)
+    rms = rms_update(promote(state["rms"]), u, w2)
+    true = rms_update(promote(state["true_rms"]), sm_rms, w2)
     store(state["rms"], rms)
-    out = m / rms.clamp_min(eps_val)
-    if leaf.stat is None:
-        return out
-    true = rms_update(promote(state["true_rms"]), promote(leaf.stat).clamp_min(0).sqrt(), w2)
     store(state["true_rms"], true)
+    out = m / rms.clamp_min(eps_val)
     direction = m / true.clamp_min(eps_val)
     mass = scalar(cells, "omb1", dtype) / w1
     return direction * (mass * leaf_norm(out, leaf) / (mass * leaf_norm(direction, leaf) + eps_val))
 
 
-@transform(truegrad("rms"), hyper=h_beta2, reads=(TRUEGRAD,))
+@transform(
+    _sm_keys("rms"),
+    hyper=h_beta2,
+    constants=_sm_consts,
+    transport=_sm_transport({"rms": "rms"}, {"true_rms": "rms"}),
+    step_dependent=_is_palm,
+    reads=_sm_reads,
+)
 def rmsprop(u, leaf, state, cells):
     dtype = u.dtype
     eps_val = scalar(cells, "eps", dtype)
     w2 = batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = rms_update(promote(state["rms"]), u, w2)
+        store(state["rms"], rms)
+        return u / rms.clamp_min(eps_val)
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = rms_update(promote(state["rms"]), sm_rms, w2)
+        store(state["rms"], rms)
+        return u / rms.clamp_min(eps_val)
     rms = rms_update(promote(state["rms"]), u, w2)
+    true = rms_update(promote(state["true_rms"]), sm_rms, w2)
     store(state["rms"], rms)
-    out = u / rms.clamp_min(eps_val)
-    if leaf.stat is None:
-        return out
-    true = rms_update(promote(state["true_rms"]), promote(leaf.stat).clamp_min(0).sqrt(), w2)
     store(state["true_rms"], true)
+    out = u / rms.clamp_min(eps_val)
     direction = u / true.clamp_min(eps_val)
     return direction * (leaf_norm(out, leaf) / (leaf_norm(direction, leaf) + eps_val))
 
 
-def _laprop_keys(group):
-    return ("exp_avg", "rms") + (("true_exp_avg", "true_rms") if group.get("second_moment") == "truegrad" else ())
-
-
-@transform(_laprop_keys, hyper=h_adam, reads=(TRUEGRAD,))
+@transform(
+    _sm_keys("exp_avg", "rms", extra=("true_exp_avg", "true_rms")),
+    hyper=h_adam,
+    constants=_sm_consts,
+    transport=_sm_transport({"exp_avg": "linear", "rms": "rms"}, {"true_exp_avg": "linear", "true_rms": "rms"}),
+    step_dependent=_is_palm,
+    reads=_sm_reads,
+)
 def laprop(u, leaf, state, cells):
     dtype = u.dtype
     eps_val = scalar(cells, "eps", dtype)
     w1 = batch_view(debias_cell(leaf.clock, "omb1", cells, dtype), u)
     w2 = batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = rms_update(promote(state["rms"]), u, w2)
+        m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(eps_val), w1)
+        store(state["rms"], rms)
+        store(state["exp_avg"], m)
+        return m
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = rms_update(promote(state["rms"]), sm_rms, w2)
+        m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(eps_val), w1)
+        store(state["rms"], rms)
+        store(state["exp_avg"], m)
+        return m
     rms = rms_update(promote(state["rms"]), u, w2)
     m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(eps_val), w1)
+    true = rms_update(promote(state["true_rms"]), sm_rms, w2)
+    tm = promote(state["true_exp_avg"]).lerp(u / true.clamp_min(eps_val), w1)
     store(state["rms"], rms)
     store(state["exp_avg"], m)
-    if leaf.stat is None:
-        return m
-    true = rms_update(promote(state["true_rms"]), promote(leaf.stat).clamp_min(0).sqrt(), w2)
-    tm = promote(state["true_exp_avg"]).lerp(u / true.clamp_min(eps_val), w1)
     store(state["true_rms"], true)
     store(state["true_exp_avg"], tm)
     mass = scalar(cells, "omb1", dtype) / w1
     return tm * (mass * leaf_norm(m, leaf) / (mass * leaf_norm(tm, leaf) + eps_val))
 
 
-@transform("exp_avg", "rms", hyper=h_adam)
+@transform(
+    _sm_keys("exp_avg", "rms", extra=("true_exp_avg", "true_rms")),
+    hyper=h_adam,
+    constants=_sm_consts,
+    transport=_sm_transport({"exp_avg": "linear", "rms": "rms"}, {"true_exp_avg": "linear", "true_rms": "rms"}),
+    step_dependent=_is_palm,
+    reads=_sm_reads,
+)
 def unscaled_adam(u, leaf, state, cells):
     """Adam's normalized EMA direction rescaled by the root second moment."""
     dtype = u.dtype
+    eps_val = scalar(cells, "eps", dtype)
     w1 = batch_view(debias_cell(leaf.clock, "omb1", cells, dtype), u)
     w2 = batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = rms_update(promote(state["rms"]), u, w2)
+        denom = rms.clamp_min(eps_val)
+        m = promote(state["exp_avg"]).lerp(u / denom, w1)
+        store(state["rms"], rms)
+        store(state["exp_avg"], m)
+        return m * denom
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = rms_update(promote(state["rms"]), sm_rms, w2)
+        denom = rms.clamp_min(eps_val)
+        m = promote(state["exp_avg"]).lerp(u / denom, w1)
+        store(state["rms"], rms)
+        store(state["exp_avg"], m)
+        return m * denom
     rms = rms_update(promote(state["rms"]), u, w2)
-    denom = rms.clamp_min(scalar(cells, "eps", dtype))
+    denom = rms.clamp_min(eps_val)
     m = promote(state["exp_avg"]).lerp(u / denom, w1)
+    true = rms_update(promote(state["true_rms"]), sm_rms, w2)
+    tdenom = true.clamp_min(eps_val)
+    tm = promote(state["true_exp_avg"]).lerp(u / tdenom, w1)
     store(state["rms"], rms)
     store(state["exp_avg"], m)
-    return m * denom
+    store(state["true_rms"], true)
+    store(state["true_exp_avg"], tm)
+    out = m * denom
+    direction = tm * tdenom
+    mass = scalar(cells, "omb1", dtype) / w1
+    return direction * (mass * leaf_norm(out, leaf) / (mass * leaf_norm(direction, leaf) + eps_val))
 
 
 def _adopt_init(param, grad, group, dtype):
-    return {"rms": grad.to(dtype).abs()}
+    g_abs = grad.to(dtype).abs()
+    if _sm_graft(group):
+        return {"rms": g_abs, "true_rms": g_abs.clone()}
+    return {"rms": g_abs}
 
 
-@transform("exp_avg", "rms", hyper=h_adam, init=_adopt_init, seeds=True)
+@transform(
+    _sm_keys("exp_avg", "rms", extra=("true_exp_avg", "true_rms")),
+    hyper=h_adam,
+    constants=_sm_consts,
+    init=_adopt_init,
+    transport=_sm_transport({"exp_avg": "linear", "rms": "rms"}, {"true_exp_avg": "linear", "true_rms": "rms"}),
+    seeds=True,
+    step_dependent=_is_palm,
+    reads=_sm_reads,
+)
 def adopt(u, leaf, state, cells):
     """The first gradient seeds the RMS second moment and writes nothing; then the momentum of the
     gradient normalized by the previous second moment."""
     dtype = u.dtype
-    rms = promote(state["rms"])
+    eps_val = scalar(cells, "eps", dtype)
     w1 = batch_view(debias_cell(leaf.clock - 1, "omb1", cells, dtype), u)
     w2 = batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u)
-    m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(scalar(cells, "eps", dtype)), w1)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = promote(state["rms"])
+        m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(eps_val), w1)
+        store(state["exp_avg"], m)
+        store(state["rms"], rms_update(rms, u, w2))
+        return m
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = promote(state["rms"])
+        m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(eps_val), w1)
+        store(state["exp_avg"], m)
+        store(state["rms"], rms_update(rms, sm_rms, w2))
+        return m
+    rms = promote(state["rms"])
+    true = promote(state["true_rms"])
+    m = promote(state["exp_avg"]).lerp(u / rms.clamp_min(eps_val), w1)
+    tm = promote(state["true_exp_avg"]).lerp(u / true.clamp_min(eps_val), w1)
     store(state["exp_avg"], m)
+    store(state["true_exp_avg"], tm)
     store(state["rms"], rms_update(rms, u, w2))
-    return m
+    store(state["true_rms"], rms_update(true, sm_rms, w2))
+    mass = scalar(cells, "omb1", dtype) / w1
+    return tm * (mass * leaf_norm(m, leaf) / (mass * leaf_norm(tm, leaf) + eps_val))
 
 
 def h_nadam(group):
@@ -203,11 +452,20 @@ def _mu_init(param, grad, group, dtype):
     return {"mu_product": torch.ones((), dtype=dtype, device=param.device)}
 
 
-@transform("exp_avg", "rms", "mu_product", hyper=h_nadam, init=_mu_init)
+@transform(
+    _sm_keys("exp_avg", "rms", "mu_product"),
+    hyper=h_nadam,
+    constants=_sm_consts,
+    init=_mu_init,
+    transport=_sm_transport({"exp_avg": "linear", "rms": "rms"}, {"true_rms": "rms"}),
+    step_dependent=_is_palm,
+    reads=_sm_reads,
+)
 def nadam(u, leaf, state, cells):
     """PyTorch's NAdam momentum schedule with a raw first moment and the debiased root second moment.
     `decoupled_weight_decay=False` adds wd * p to the gradient first."""
     dtype = u.dtype
+    eps_val = scalar(cells, "eps", dtype)
     if "coupled_decay" in cells:
         u = u + promote(leaf.param) * scalar(cells, "coupled_decay", dtype)
     beta1, step = scalar(cells, "beta1", dtype), leaf.clock.to(dtype)
@@ -221,40 +479,95 @@ def nadam(u, leaf, state, cells):
     md = scalar(cells, "momentum_decay", dtype)
     mu = beta1 * (1 - 0.5 * torch.pow(base, step * md))
     mu_next = beta1 * (1 - 0.5 * torch.pow(base, (step + 1) * md))
+    w2 = batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u)
     m = promote(state["exp_avg"]).lerp(u, scalar(cells, "omb1", dtype))
-    rms = rms_update(promote(state["rms"]), u, batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u))
     product = promote(state["mu_product"]) * mu
     store(state["exp_avg"], m)
-    store(state["rms"], rms)
     store(state["mu_product"], product)
-    denom = rms.clamp_min(scalar(cells, "eps", dtype))
     mu_v, mu_next_v, prod_v = batch_view(mu, u), batch_view(mu_next, u), batch_view(product, u)
-    return u / denom * ((1 - mu_v) / (1 - prod_v)) + m / denom * (mu_next_v / (1 - prod_v * mu_next_v))
+    c1 = (1 - mu_v) / (1 - prod_v)
+    c2 = mu_next_v / (1 - prod_v * mu_next_v)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = rms_update(promote(state["rms"]), u, w2)
+        store(state["rms"], rms)
+        denom = rms.clamp_min(eps_val)
+        return u / denom * c1 + m / denom * c2
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = rms_update(promote(state["rms"]), sm_rms, w2)
+        store(state["rms"], rms)
+        denom = rms.clamp_min(eps_val)
+        return u / denom * c1 + m / denom * c2
+    rms = rms_update(promote(state["rms"]), u, w2)
+    true = rms_update(promote(state["true_rms"]), sm_rms, w2)
+    store(state["rms"], rms)
+    store(state["true_rms"], true)
+    denom = rms.clamp_min(eps_val)
+    tdenom = true.clamp_min(eps_val)
+    out = u / denom * c1 + m / denom * c2
+    direction = u / tdenom * c1 + m / tdenom * c2
+    return direction * (leaf_norm(out, leaf) / (leaf_norm(direction, leaf) + eps_val))
 
 
 def h_ademamix(group):
     b1, b2, b3 = (beta(group, i, 3) for i in range(3))
-    step, warm_beta, warm_alpha = group.get("step", 0), group.get("beta3_warmup"), group.get("alpha_warmup")
+    step = group.get("step", 0)
+    warm_beta = group.get("beta3_warmup")
+    warm_alpha = group.get("alpha_warmup")
+    if warm_beta is not None:
+        warm_beta = count("beta3_warmup", warm_beta)
+    if warm_alpha is not None:
+        warm_alpha = count("alpha_warmup", warm_alpha)
     alpha = checked("alpha", group["alpha"], -math.inf, math.inf)
     if warm_alpha and step < warm_alpha:
         alpha = alpha * step / warm_alpha
     if warm_beta and step < warm_beta:
         target = (1 - step / warm_beta) * half_life(b1) + step / warm_beta * half_life(b3)
         b3 = min(max(0.5 ** (1 / (target + 1)), 0.0), 1 - 1e-8)
-    return {"omb1": 1 - b1, "omb2": 1 - b2, "eps": eps(group), "omb3": 1 - b3, "alpha": alpha}
+    b2_cells = h_beta2(group, 3)
+    return {**decay_cells("omb1", b1), **b2_cells, **decay_cells("omb3", b3), "alpha": alpha}
 
 
-@transform("exp_avg_fast", "exp_avg_slow", "rms", hyper=h_ademamix)
+def _ademamix_step_dependent(group):
+    return bool(group.get("palm") or group.get("alpha_warmup") or group.get("beta3_warmup"))
+
+
+@transform(
+    _sm_keys("exp_avg_fast", "exp_avg_slow", "rms"),
+    hyper=h_ademamix,
+    constants=_sm_consts,
+    transport=_sm_transport({"exp_avg_fast": "linear", "exp_avg_slow": "linear", "rms": "rms"}, {"true_rms": "rms"}),
+    step_dependent=_ademamix_step_dependent,
+    reads=_sm_reads,
+)
 def ademamix(u, leaf, state, cells):
     """Debiased fast EMA, raw slow EMA, and debiased root second moment."""
     dtype = u.dtype
+    eps_val = scalar(cells, "eps", dtype)
     fast = promote(state["exp_avg_fast"]).lerp(u, batch_view(debias_cell(leaf.clock, "omb1", cells, dtype), u))
     slow = promote(state["exp_avg_slow"]).lerp(u, scalar(cells, "omb3", dtype))
-    rms = rms_update(promote(state["rms"]), u, batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u))
+    w2 = batch_view(debias_cell(leaf.clock, "omb2", cells, dtype), u)
     store(state["exp_avg_fast"], fast)
     store(state["exp_avg_slow"], slow)
+    num = fast + slow * scalar(cells, "alpha", dtype)
+    sm_key = cells.get("_sm")
+    if sm_key is None or sm_key not in leaf.stats:
+        rms = rms_update(promote(state["rms"]), u, w2)
+        store(state["rms"], rms)
+        return num / rms.clamp_min(eps_val)
+    sm_rms = promote(leaf.stats[sm_key]).clamp_min(0).sqrt()
+    if not cells.get("_graft", True):
+        rms = rms_update(promote(state["rms"]), sm_rms, w2)
+        store(state["rms"], rms)
+        return num / rms.clamp_min(eps_val)
+    rms = rms_update(promote(state["rms"]), u, w2)
+    true = rms_update(promote(state["true_rms"]), sm_rms, w2)
     store(state["rms"], rms)
-    return (fast + slow * scalar(cells, "alpha", dtype)) / rms.clamp_min(scalar(cells, "eps", dtype))
+    store(state["true_rms"], true)
+    out = num / rms.clamp_min(eps_val)
+    direction = num / true.clamp_min(eps_val)
+    return direction * (leaf_norm(out, leaf) / (leaf_norm(direction, leaf) + eps_val))
 
 
 @transform()
@@ -339,6 +652,7 @@ def schedule_free(u, leaf, state, cells):
     init=_z_init,
     applies=True,
     hyper=lambda group: {**h_beta1(group), "ball": checked("sam_step_size", group["sam_step_size"])},
+    transport={"exp_avg": "linear"},
 )
 def msam(u, leaf, state, cells):
     """Momentum-SAM: z is the iterate, the parameter sits `sam_step_size` ahead along the momentum."""
@@ -360,7 +674,9 @@ def caution(u, leaf, state, cells):
 
 
 @transform(
-    "mars_old_grad", hyper=lambda group: {**h_beta1(group), "mars_gamma": checked("mars_gamma", group["mars_gamma"])}
+    "mars_old_grad",
+    hyper=lambda group: {**h_beta1(group, (2, 3)), "mars_gamma": checked("mars_gamma", group["mars_gamma"])},
+    transport={"mars_old_grad": "linear"},
 )
 def mars(u, leaf, state, cells):
     """MARS (arXiv:2411.10438): the gradient plus gamma * beta1 / (1 - beta1) times its change from
@@ -372,7 +688,11 @@ def mars(u, leaf, state, cells):
     return c * (1.0 / leaf_norm(c, leaf).clamp_min(1.0))
 
 
-@transform("exp_avg", hyper=lambda group: {**h_beta1(group), "beta2": beta(group, 1), "omb2": 1 - beta(group, 1)})
+@transform(
+    "exp_avg",
+    hyper=lambda group: {**h_beta1(group), "beta2": beta(group, 1), "omb2": 1 - beta(group, 1)},
+    transport={"exp_avg": "linear"},
+)
 def lion(u, leaf, state, cells):
     """Lion (arXiv:2302.06675): the sign of the interpolated momentum, the momentum then its own EMA
     from its previous value. No eps; 1 - beta comes from the cells so beta within 2**-30 of 1 stays exact."""
@@ -389,9 +709,13 @@ def signum(u, leaf, state, cells):
     return u.sign()
 
 
-def clip(name):
-    """Gradient and update clipping / magnitude compression policies by name."""
-    if name not in (
+def clip(policy):
+    """Gradient and update clipping / magnitude compression policies by name or custom `@transform`."""
+    if callable(policy):
+        if not hasattr(policy, "keys") or not hasattr(policy, "hyper"):
+            raise ValueError(f"custom clipping callable must be decorated with @transform, got {policy!r}")
+        return policy
+    if policy not in (
         "l2_clip",
         "rmsnorm_clip",
         "trust_region_clip",
@@ -399,44 +723,47 @@ def clip(name):
         "mu_law_compress",
         "softsign_compress",
     ):
-        raise ValueError(f"unknown clipping {name!r}")
+        raise ValueError(f"unknown clipping {policy!r}")
 
     @transform()
     def clipped(u, leaf, state, cells):
-        if name in ("l2_clip", "rmsnorm_clip"):
-            norm = leaf_norm(u, leaf) if name == "l2_clip" else leaf_norm(u, leaf) / math.sqrt(leaf.size)
+        if policy in ("l2_clip", "rmsnorm_clip"):
+            norm = leaf_norm(u, leaf) if policy == "l2_clip" else leaf_norm(u, leaf) / math.sqrt(leaf.size)
             return u * (1.0 / norm.clamp_min(1.0))
-        if name == "trust_region_clip":
+        if policy == "trust_region_clip":
             x = u / 1.5
             tanh = x.tanh()
             x = x.abs().log1p().copysign(tanh) * 0.1 + tanh * 0.9
             return (x * 1.5).clamp(-2, 2)
-        if name == "a_law_compress":
+        if policy == "a_law_compress":
             xa = u.abs() * 87.6
             # Operand-guarded log so xa < 1 never evaluates log of a value below 1.
             return torch.where(xa < 1, xa, 1 + xa.clamp_min(1.0).log()).copysign(u) * (1 / (1 + math.log(87.6)))
-        if name == "mu_law_compress":
+        if policy == "mu_law_compress":
             return ((u.abs() * 127.0).log1p() / math.log1p(127.0)).copysign(u)
         return 2.0 * u / (1.0 + u.abs())
 
     return clipped
 
 
-def _chain(body, *, gradient_clipping=None, update_clipping=None, mars_on=False, caution_on=False):
-    head = (clip(gradient_clipping),) if gradient_clipping else ()
+def _chain(body, *, gradient_clipping=None, update_clipping=None, mars_on=False, caution_on=False, pre=(), post=()):
+    head = tuple(pre) + ((clip(gradient_clipping),) if gradient_clipping else ())
     if mars_on:
         head = head + (mars,)
     tail = (caution,) if caution_on else ()
     if update_clipping:
         tail = tail + (clip(update_clipping),)
+    tail = tail + tuple(post)
     return head + tuple(body) + tail
 
 
 class Elementwise(Optimizer):
     """An optimizer whose chains are its `bodies` inside optional wrappers:
-    `gradient_clipping`, `update_clipping` (names from `clip`), `mars`, `caution`."""
+    `pre`, `gradient_clipping`, `mars`, `caution`, `update_clipping`, `post`, plus `second_moment`
+    (`StatKey` or `StatProducer`), `graft`, and `palm`."""
 
     body = ()
+    options = Optimizer.options + ("second_moment", "graft", "palm")
 
     def __init__(
         self,
@@ -448,8 +775,22 @@ class Elementwise(Optimizer):
         mars=False,
         caution=False,
         mars_gamma=0.0025,
+        pre=(),
+        post=(),
+        second_moment=None,
+        graft=True,
+        palm=False,
+        beta2_scale=0.8,
         **options,
     ):
+        merged = dict(
+            defaults,
+            mars_gamma=mars_gamma,
+            second_moment=resolve_stat_key(second_moment),
+            graft=bool(graft),
+            palm=bool(palm),
+            beta2_scale=float(beta2_scale),
+        )
         self.chains = {
             name: _chain(
                 body,
@@ -457,13 +798,44 @@ class Elementwise(Optimizer):
                 update_clipping=update_clipping,
                 mars_on=mars,
                 caution_on=caution,
+                pre=pre,
+                post=post,
             )
-            for name, body in self.bodies(defaults).items()
+            for name, body in self.bodies(merged).items()
         }
-        super().__init__(params, dict(defaults, mars_gamma=mars_gamma), **options)
+        super().__init__(params, merged, **options)
 
     def bodies(self, defaults):
         return {"all": self.body}
+
+    def _validate_group_stats(self, group):
+        super()._validate_group_stats(group)
+        sm = resolve_stat_key(group.get("second_moment"))
+        if sm is not None:
+            all_reads = {key for chain in self.chains.values() for key in self._chain_reads(chain, group)}
+            if sm not in all_reads:
+                raise ValueError(f"{type(self).__name__} does not support second_moment={sm.name!r}")
+
+    def _active(self, group):
+        active = super()._active(group)
+        sm = resolve_stat_key(group.get("second_moment"))
+        if sm is not None:
+            for param in active:
+                name = self.route(param, group)
+                if sm not in self._chain_reads(self.chains[name], group):
+                    raise ValueError(f"{type(self).__name__} chain {name!r} does not consume second_moment={sm.name!r}")
+        return active
+
+    def add_param_group(self, param_group):
+        if "second_moment" in param_group:
+            param_group = dict(param_group, second_moment=resolve_stat_key(param_group["second_moment"]))
+        super().add_param_group(param_group)
+
+    def load_state_dict(self, state_dict):
+        for group in state_dict["param_groups"]:
+            if "second_moment" in group:
+                group["second_moment"] = resolve_stat_key(group["second_moment"])
+        super().load_state_dict(state_dict)
 
 
 class SGD(Elementwise):
@@ -476,7 +848,7 @@ class SGD(Elementwise):
 
 
 class AdamW(Elementwise):
-    """AdamW with decoupled weight decay and optional TrueGrad second-moment grafting."""
+    """AdamW with decoupled weight decay and optional `second_moment` stat plugin."""
 
     body = (adam,)
 
@@ -566,7 +938,7 @@ class AdEMAMix(Elementwise):
 
 
 class RMSprop(Elementwise):
-    """RMSprop with the debiased second moment of `betas[1]`; both second moments share it."""
+    """RMSprop with the debiased second moment of `betas[1]`; optional `second_moment` stat plugin."""
 
     body = (rmsprop,)
 
@@ -575,7 +947,7 @@ class RMSprop(Elementwise):
 
 
 class LaProp(Elementwise):
-    """LaProp (arXiv:2002.04839): EMA over RMS-normalized gradients, with optional TrueGrad grafting."""
+    """LaProp (arXiv:2002.04839): EMA over RMS-normalized gradients, with optional `second_moment` plugin."""
 
     body = (laprop,)
 
@@ -644,10 +1016,7 @@ class Modal(Elementwise):
         return cells["count"]
 
     def step(self, closure=None):
-        if any(
-            group.get("train_mode", True) is False and any(p.grad is not None for p in group["params"])
-            for group in self.param_groups
-        ):
+        if any(group.get("train_mode", True) is False for group in self.param_groups):
             raise RuntimeError("optimizer is in eval mode; call train() before step()")
         return super().step(closure)
 
@@ -696,6 +1065,8 @@ class SFAdamW(Modal):
     @staticmethod
     def switch(param, z_target, group, mode):
         beta1 = group["betas"][0]
+        if not mode and beta1 == 0.0:
+            raise ValueError("SFAdamW cannot switch to eval() when betas[0] == 0")
         weight = 1 - beta1 if mode else 1 - 1 / beta1
         z = promote(z_target)
         p = promote(param)
@@ -728,7 +1099,7 @@ class MSAM(Modal):
         super().__init__(params, arguments(locals()), **options)
 
 
-@transform("exp_avg", hyper=h_beta1)
+@transform("exp_avg", hyper=h_beta1, transport={"exp_avg": "linear"})
 def nesterov_convex(u, leaf, state, cells):
     """Nesterov momentum as KellerJordan/Muon has it: the EMA, then (1 - beta1) g + beta1 m."""
     dtype = u.dtype

@@ -60,8 +60,8 @@ def step(model, optimizer, expected, count):
 
 
 def setup(model, *, truegrad=True):
-    observer = heavyball.observe(model, truegrad=truegrad, snat=DAMPING, granularity="token", loss_reduction="sum")
-    optimizer = heavyball.SGD(model.parameters(), lr=LR, beta=0.0, weight_decay=0.0, gradient="snat")
+    observer = heavyball.observe(model, truegrad=truegrad, snat=DAMPING, loss_reduction="sum")
+    optimizer = heavyball.SGD(model.parameters(), lr=LR, beta=0.0, weight_decay=0.0, gradient=heavyball.SNAT_KEY)
     return observer, optimizer
 
 
@@ -169,15 +169,15 @@ def tied():
     control_param = nn.Parameter(model.embedding.weight.detach().clone())
     embedded = gather(tokens[:, None].expand(-1, 2), control_param).tanh()
     (einsum("bi,oi->bo", embedded, control_param) * weights).sum().backward()
-    observer = heavyball.observe(model, snat=DAMPING, granularity="token", loss_reduction="sum")
+    observer = heavyball.observe(model, snat=DAMPING, loss_reduction="sum")
     optimizer = heavyball.AdamW(
         model.parameters(),
         lr=LR,
         betas=(0.5, 0.5),
         eps=1e-8,
         weight_decay=0,
-        gradient="snat",
-        second_moment="truegrad",
+        gradient=heavyball.SNAT_KEY,
+        second_moment=heavyball.TRUEGRAD,
     )
     control = TGAdamW([control_param], lr=LR, betas=(0.5, 0.5, 0.5), eps=1e-8, weight_decay=0, graft=True)
     (model(tokens) * weights).sum().backward()

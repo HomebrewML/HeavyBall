@@ -71,7 +71,7 @@ def timed_snat(mesh_shape, distributed, args):
     names = ("replicate", "shard") if len(mesh_shape) == 2 else ("shard",)
     fully_shard(model, mesh=init_device_mesh("cuda", mesh_shape, mesh_dim_names=names))
     x = torch.randn(8, args.side, device="cuda", dtype=torch.bfloat16)
-    handle = heavyball.attach(model, [heavyball.SNAT(0.1, granularity="example", distributed=distributed)])
+    handle = heavyball.attach(model, [heavyball.SNAT(0.1, distributed=distributed)])
 
     def bwd_once():
         handle.solve_counts.clear()

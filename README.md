@@ -21,10 +21,11 @@ summary = opt.summary()
 
 Composable keyword options across optimizers:
 - `caution=True`, `mars=True` (`mars_gamma`), `palm=True` (`beta2_scale`)
-- `gradient_clipping` / `update_clipping`: `"l2_clip"`, `"rmsnorm_clip"`, `"trust_region_clip"`, `"a_law_compress"`, `"mu_law_compress"`, `"softsign_compress"`
+- `gradient_clipping` / `update_clipping`: `"l2_clip"`, `"rmsnorm_clip"`, `"trust_region_clip"`, `"a_law_compress"`, `"mu_law_compress"`, `"softsign_compress"`, or any custom `@transform` callable
+- `pre=()` / `post=()` custom transform hooks on `Elementwise` optimizers, plus `grafted(magnitude, direction, floor=1e-6)` and ad-hoc `Optimizer(params, chains=..., route=...)` without subclassing
 - `storage_dtype`: `"float32"` (wide compute dtype), `"bfloat16"` (stochastic rounding), or `"bfloat16+8"` (`bfloat16` + `int8` correction, 15 fraction bits; symmetric Gram covariances and orthogonal/spectral factors remain in wide dtype)
-- `gradient="snat"`, `second_moment="truegrad"` (paired with `heavyball.attach(...)` or `heavyball.observe(...)`; requesting a statistic that no active transform reads raises `ValueError`)
-- `cross_layer_sharding=True` (default; set `False` to use `AllGatherExchange`)
+- `gradient=heavyball.SNAT_KEY`, `second_moment=heavyball.TRUEGRAD`, `graft=True` (paired with `heavyball.attach(...)` or `heavyball.observe(...)`; `StatKey` or `StatProducer` values only — strings raise `ValueError`, requesting a statistic that no active transform reads raises `ValueError`, and `graft=False` replaces the second moment directly with no extra buffer)
+- `cross_layer_sharding=True` (alias for `"world"`, default; `"shard"` scopes whole-leaf balancing and exchanges inside each replica's `shard_group`; `False` uses `AllGatherExchange`)
 
 `p.grad is None` skips a parameter cleanly; an allocated zero gradient advances it.
 
@@ -32,20 +33,29 @@ Composable keyword options across optimizers:
 
 ```python
 # Typed producer API (call after fully_shard when using FSDP2/HSDP).
-# Under DP/FSDP2/HSDP, distributed="global" (default) uses sample-weighted TrueGrad
+# Exact per-site factored TrueGrad (D^2.T @ X^2, cuDNN conv{1,2,3}d_weight(x^2, shape, d^2))
+# and factored/dual/cross-Gram SNAT (no `granularity` flag, no F.unfold, no while_loop).
+# Under DP/FSDP2/HSDP, distributed="global" (default) uses batched count-weighted TrueGrad
 # reductions and owner-sharded single-solve cross-rank SNAT via sharding.exchange_tensors.
 handle = heavyball.attach(
     model,
-    [heavyball.TrueGrad(granularity="example", distributed="global"), heavyball.SNAT(damping=0.1, distributed="global")],
+    [heavyball.TrueGrad(distributed="global"), heavyball.SNAT(damping=0.1, distributed="global")],
     scaler=scaler,
 )
 # Equivalent convenience wrapper:
 # handle = heavyball.observe(model, truegrad=True, snat=0.1, scaler=scaler)
-opt = heavyball.AdamW(model.parameters(), lr=1e-3, gradient="snat", second_moment="truegrad")
+opt = heavyball.AdamW(
+    model.parameters(),
+    lr=1e-3,
+    gradient=heavyball.SNAT_KEY,
+    second_moment=heavyball.TRUEGRAD,
+    graft=True,  # set False to replace rms directly with zero extra buffer
+)
 # ... forward, backward, opt.step(), opt.zero_grad()
 handle.remove()
 
-# SAM compiles one graph per phase (perturb, restore, inner step) and restores weights on failure.
+# SAM pauses observation hooks on its first perturbation pass, compiles one graph per phase
+# (perturb, restore, inner step), and restores weights on failure.
 sam = heavyball.SAM(heavyball.MuonAdamW(model.parameters(), lr=2e-3), ball=0.05, adaptive=True)
 
 # SplitOpt composes different optimizers per parameter group.
@@ -55,7 +65,9 @@ split = heavyball.SplitOpt([
 ])
 ```
 
-Custom research statistics implement the typed `StatProducer` protocol and declare a `StatKey` read by `@transform(..., reads=(...))`.
+Built-in `TrueGrad` and `SNAT` handlers cover `Linear`, `Conv1d`/`Conv2d`/`Conv3d` (including `groups >= 1`, `"same"`/`"valid"`, and non-zero `padding_mode`), `Embedding` (zeroing `padding_idx`), `LayerNorm`, `RMSNorm`, `GroupNorm`, and `BatchNorm1d`/`BatchNorm2d`/`BatchNorm3d` (without mutating running stats), and are extensible via `register_default(...)`, `.register(...)`, or `handlers=`.
+
+Custom research statistics implement the typed `StatProducer` protocol, declare a `StatKey`, publish via `set_param_stat(...)` (auto-cleared by `zero_grad()`), and are read by `@transform(..., reads=(...))`. `heavyball/optimizer.py` contains zero hardcoded plugin names or state slot names; duplicate logical state keys across transforms in a chain are automatically occurrence-scoped. Use `pause_observation()` to suppress observation hooks inside auxiliary backward passes, `decay_cells()` for precision-preserving `1 - beta` cells, and `grafted(magnitude, direction)` to compose any two transforms.
 
 ## FSDP2 / HSDP and Distributed Checkpointing
 
@@ -72,15 +84,15 @@ set_optimizer_state_dict(model, opt, optim_state_dict=state["optimizer"])
 
 This allocates state buffers and registers lazily created `param_groups` metadata without compiling kernels or letting DCP's `_init_optim_state` invoke `step()` on trained weights (which would re-initialize `Scion` or retract `SpEL`).
 
-## Exported API (47 Optimizers + 16 Core/Stats Symbols = 63 Exports)
+## Exported API (47 Optimizers + 20 Core/Stats Symbols = 67 Exports)
 
-Six non-test modules (`5,324` lines total: `__init__.py`, `elementwise.py`, `matrix.py`, `optimizer.py`, `sharding.py`, `stats.py`) plus `py.typed`:
+Six non-test modules (`6,589` lines total: `__init__.py`, `elementwise.py`, `matrix.py`, `optimizer.py`, `sharding.py`, `stats.py`) plus `py.typed`:
 
 - **Elementwise & modal (18):** `AdamW`, `SGD`, `RMSprop`, `LaProp`, `NAdam`, `AdEMAMix`, `ADOPT`, `AdamC`, `UnscaledAdamW`, `SignLaProp`, `OrthoLaProp`, `LaPropOrtho`, `HyperBallAdamW`, `Lion`, `SignSGD`, `SFAdamW`, `MSAM`, `MSAMLaProp`.
 - **Orthogonal & Scion (8):** `Muon`, `MuonAdamW`, `MuonLaProp`, `Scion`, `AdaMuon`, `NorMuon`, `PolarGrad`, `Aurora`.
 - **SOAP, KL-SOAP & Shampoo (13):** `SOAP`, `KLSOAP`, `HeavySOAP`, `HeavyKLSOAP`, `SOLP`, `HeavySOLP`, `SOAPNAdam`, `HeavySOAPNAdam`, `SOAPAdEMAMix`, `HeavySOAPAdEMAMix`, `KLShampoo`, `HeavyKLShampoo`, `Shampoo`.
 - **PSGD, LATHER, SUDS & manifolds (8):** `PSGDKron`, `PSGDPRO`, `QSGD`, `PSGDLRA`, `LATHER`, `SUDSAdamW`, `Oblique`, `SpEL`.
-- **Core & stats (16):** `ExecutionSummary`, `SNAT`, `SNAT_KEY`, `TRUEGRAD`, `StatKey`, `StatProducer`, `StatsHandle`, `TrueGrad`, `attach`, `observe`, `MODE`, `SAM`, `Optimizer`, `SplitOpt`, `compile_step`, `transform`.
+- **Core, stats & extensibility (20):** `ExecutionSummary`, `SNAT`, `SNAT_KEY`, `TRUEGRAD`, `StatKey`, `StatProducer`, `StatsHandle`, `TrueGrad`, `attach`, `observe`, `MODE`, `SAM`, `Optimizer`, `SplitOpt`, `compile_step`, `decay_cells`, `grafted`, `pause_observation`, `set_param_stat`, `transform`.
 
 Modal optimizers (`SFAdamW`, `MSAM`, `MSAMLaProp`) require `opt.eval()` before evaluation and `opt.train()` before resuming training; calling `step()` in eval mode raises `RuntimeError`.
 
@@ -132,6 +144,21 @@ For reference on `4×512 bfloat16`, `torch_fused` `AdamW` measured `0.319 [0.318
 | `hsdp2x2` | `22.90 [22.88, 23.63]` / `4`/`16` / `28.8` | `32.62 [32.48, 34.68]` / `16`/`64` / `46.8` | **1.42×** / `-38.5%` |
 | `fsdp4` | `22.76 [22.75, 23.03]` / `4`/`16` / `60.8` | `27.58 [27.52, 28.94]` / `16`/`64` / `71.8` | **1.21×** / `-15.3%` |
 
+**Factored `TrueGrad` & `SNAT` before/after (`bench_stats.py`, 3 fresh processes, `bfloat16`, RTX 3090, `torch 2.16.0+cu135`, CUDA 13.5, `max-autotune-no-cudagraphs`; isolated per-group `TORCHINDUCTOR_CACHE_DIR`):**
+
+| Case / Mode | Baseline `18b0a21` `token` (`ms`) / peak (`MB`) | Baseline `18b0a21` `example` (`ms`) / peak (`MB`) | Refactored (`ms`) / peak (`MB`) | Speedup / VRAM delta (vs `token`) |
+| --- | ---: | ---: | ---: | ---: |
+| `tied` / `snat` | `46.457 [45.884, 47.191]` / `21.76` | — | `1.690 [1.568, 2.053]` / `25.77` | **27.5×** / `+4.01 MB` |
+| `dual` / `snat` | `36.494 [35.991, 36.587]` / `18.86` | — | `20.065 [19.231, 20.423]` / `18.86` | **1.82×** / `0%` |
+| `conv2d` / `snat` | `23.580 [23.565, 23.708]` / `22.92` | `5.207 [4.964, 5.411]` / `14.76`\* | `15.289 [14.992, 15.426]` / `18.30` | **1.54×** / **`-20.2%`** |
+| `transformer` / `snat` | `19.652 [19.568, 19.975]` / `49.56` | `13.767 [13.544, 13.809]` / `48.74`\* | `20.178 [19.609, 20.940]` / `49.56` | `0.97×` (overlap) / `0%` |
+| `conv2d` / `truegrad` | `3.723 [3.181, 3.861]` / `11.81` | `3.840 [3.345, 3.907]` / `10.66` | `3.298 [3.268, 3.319]` / `1.08` | **1.13×** / **`-90.9%` (`10.9×`)** |
+| `tied` / `truegrad` | `1.282 [1.270, 1.284]` / `24.75` | `1.479 [1.475, 1.492]` / `80.38` | `1.285 [1.069, 1.302]` / `24.75` | `1.00×` (`-69.2%` vs `example`) |
+| `transformer` / `truegrad` | `7.866 [5.751, 8.053]` / `34.92` | `7.530 [6.692, 8.999]` / `50.39` | `5.516 [5.015, 7.616]` / `34.92` | **1.43×** (`-30.7%` vs `example`) |
+| `dual` / `truegrad` | `7.198 [7.063, 7.249]` / `11.50` | — | `6.634 [6.570, 6.644]` / `11.50` | **1.09×** / `0%` |
+
+\*`example` granularity in `18b0a21` solves a coarser batch-level Gram (`N=B`, e.g., `N=4` vs exact per-site `N=1024` on `conv2d`, `N=8` vs `N=256` on `transformer`). On the same 4× RTX 3090 node, `bench_dist.py --mode snat --layers 16 --side 512` improved `fsdp4` global from `17.055 [16.835, 17.290]` to `14.787 [14.405, 15.422] ms` (**1.15×**, `60.76 MB`, `4/16` solves) and `hsdp2x2` global from `18.708 [18.045, 19.017]` to `15.975 [15.461, 16.901] ms` (**1.17×**, `28.76 MB`, `4/16` solves). On `bench_adamw.py combo` (`SCALE=1`, `float32`, 135 leaves, 68 kernels), decoupled `StatKey` / `clear_slots` dispatch measured `1263.26 [1255.48, 1264.74] µs` vs `1226.14 [1217.08, 1235.87] µs` (`+37 µs`, `+3.0%` host dispatch; GPU kernel time unchanged).
+
 Reuse a persistent `TORCHINDUCTOR_CACHE_DIR` across training jobs to amortize cold `max-autotune-no-cudagraphs` compilation.
 
 ## Verification
@@ -144,7 +171,7 @@ bash heavyball/tests/all.sh
 # Or parallel 4-node release shards via ci/gpu_tests.py --tier release --nodes 4
 ```
 
-See [`heavyball/DESIGN.md`](heavyball/DESIGN.md) for architecture details and known limitations, and [`CHANGELOG.md`](CHANGELOG.md) for breaking changes from HeavyBall 3.x.
+See [`docs/heavyball4.md`](docs/heavyball4.md) for architecture details and known limitations, and [`CHANGELOG.md`](CHANGELOG.md) for breaking changes from HeavyBall 3.x.
 
 ## License
 

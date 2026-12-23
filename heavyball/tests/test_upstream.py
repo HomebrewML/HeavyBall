@@ -343,7 +343,7 @@ def muon_upstream():
     m = torch.zeros_like(g)
     state = {"exp_avg": m}
     leaf = heavyball.optimizer.Leaf(
-        p, g, None, torch.tensor(1, device=DEVICE), torch.tensor(1, device=DEVICE), None, g.numel(), 0
+        p, g, torch.tensor(1, device=DEVICE), torch.tensor(1, device=DEVICE), None, g.numel(), 0
     )
     cells = {
         "beta1": torch.tensor(0.8, dtype=torch.float64, device=DEVICE),
