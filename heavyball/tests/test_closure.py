@@ -212,6 +212,42 @@ def splitopt_and_composable():
         check(f"composable AdamW clipping={clip_name}", torch.isfinite(p).all().item() and p.is_cuda)
 
 
+def wrapper_delegation():
+    net = model(21, dtype=torch.float32)
+    sam_sf = heavyball.SAM(heavyball.SFAdamW(net.parameters(), lr=0.05), ball=0.1)
+    sam_sf.init_state()
+    summary = sam_sf.summary()
+    check("SAM delegates init_state() and summary()", isinstance(summary, heavyball.ExecutionSummary))
+    sam_sf.eval()
+    x = torch.randn(4, 4, device=DEVICE, dtype=torch.float32)
+    raised_sam = False
+    try:
+        sam_sf.step(lambda: net(x).square().mean())
+    except RuntimeError:
+        raised_sam = True
+    sam_sf.train()
+    check("SAM delegates eval()/train() to modal optimizer", raised_sam)
+
+    net2 = model(22, dtype=torch.float32)
+    split = heavyball.SplitOpt(
+        [
+            {"params": [net2[0].weight, net2[0].bias], "optimizer": heavyball.SFAdamW, "lr": 0.05},
+            {"params": [net2[2].weight, net2[2].bias], "optimizer": heavyball.AdamW, "lr": 0.05},
+        ]
+    )
+    split.init_state()
+    states_ready = all(bool(o.state[p]) for o in split.optimizers for g in o.param_groups for p in g["params"])
+    split.eval()
+    net2(x).square().mean().backward()
+    raised_split = False
+    try:
+        split.step()
+    except RuntimeError:
+        raised_split = True
+    split.train()
+    check("SplitOpt delegates init_state(), eval(), and train()", states_ready and raised_split)
+
+
 def main():
     started = time.monotonic()
     import heavyball32
@@ -264,6 +300,7 @@ def main():
     modal_hb32()
     modal_precision_and_guards()
     splitopt_and_composable()
+    wrapper_delegation()
     torch.cuda.synchronize()
     print(
         f"SUMMARY passed={sum(RESULTS)} failed={len(RESULTS) - sum(RESULTS)} total={len(RESULTS)} skipped=0 "

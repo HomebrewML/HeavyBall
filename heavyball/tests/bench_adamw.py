@@ -1,4 +1,4 @@
-"""Fresh-process AdamW step timing on 135 leaves of 7 shapes, the workload of the fusion sweep."""
+"""Fresh-process AdamW step timing on 135 leaves across 7 shapes."""
 
 import json
 import os

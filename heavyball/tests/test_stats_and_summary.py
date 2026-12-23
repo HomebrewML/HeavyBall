@@ -1,11 +1,13 @@
 """Verification gates for HeavyBall 4's typed `stats.py` producers (`TrueGrad`, global owner-solved
 `SNAT`, custom `StatProducer`), `ExecutionSummary` via `meta` tensors, loud unused-stat rejection,
-and fixed `LATHER` (single-GPU and `--mesh 4` / `--mesh 2x2`)."""
+context-managed handles, gradient release, and `LATHER` (single-GPU and `--mesh 4` / `--mesh 2x2`)."""
 
+import gc
 import os
 import sys
 import time
 import traceback
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -239,10 +241,51 @@ def test_fixed_lather() -> None:
         worst = max(worst, (opt.state[p]["rms"] - ref.v.sqrt()).abs().max().item())
         worst = max(worst, (opt.state[p]["b0"] - ref.basis[0]).abs().max().item())
     check(
-        "fixed LATHER matches independent fp64 oracle (clock-1, momentum back-proj, refine, rms transport)",
+        "LATHER matches independent fp64 oracle (clock-1, momentum back-proj, refine, rms transport)",
         worst <= 1e-13 and rms_changed,
         f"max_gap={worst:.3e}",
     )
+
+
+def test_ergonomics_and_grad_release() -> None:
+    model = nn.Sequential(nn.Linear(8, 6, device=DEVICE), nn.Tanh(), nn.Linear(6, 4, device=DEVICE))
+    opt = heavyball.MuonAdamW(model.parameters(), lr=1e-2)
+    summary = opt.summary()
+    text = str(summary)
+    param_ids = [str(id(p)) for p in model.parameters()]
+    summary_ok = (
+        "ExecutionSummary" in text
+        and "persistent_state:" in text
+        and "estimated_workspace:" in text
+        and "leaves:" in text
+        and all(pid not in text for pid in param_ids)
+    )
+    check("ExecutionSummary.__str__ is readable and hides raw param ids", summary_ok, text.replace("\n", " | "))
+
+    # Context manager removes hooks on exit.
+    x = torch.randn(4, 8, device=DEVICE)
+    with heavyball.observe(model, truegrad=True) as handle:
+        active_hooks = len(handle.handles)
+        model(x).square().mean().backward()
+    removed_hooks = len(handle.handles)
+    check("observe() context manager removes hooks on exit", active_hooks > 0 and removed_hooks == 0)
+
+    # Optimizer does not retain gradient references after step() when model.zero_grad(set_to_none=True) is used.
+    m2 = nn.Sequential(nn.Linear(8, 6, device=DEVICE), nn.Linear(6, 4, device=DEVICE))
+    opt2 = heavyball.AdamW(m2.parameters(), lr=1e-2)
+    refs = []
+    for step_idx in range(3):
+        refs.clear()
+        m2(torch.randn(4, 8, device=DEVICE)).square().mean().backward()
+        refs.extend(weakref.ref(p.grad) for p in m2.parameters() if p.grad is not None)
+        opt2.step()
+        m2.zero_grad(set_to_none=True)
+        gc.collect()
+        alive = sum(r() is not None for r in refs)
+        if alive != 0:
+            check("step() releases gradient references immediately", False, f"step={step_idx} alive={alive}")
+            return
+    check("step() releases gradient references immediately", True)
 
 
 def run_mesh(mesh_shape: tuple[int, ...]) -> None:
@@ -373,6 +416,7 @@ def main() -> None:
         test_example_truegrad_and_snat,
         test_custom_research_producer,
         test_fixed_lather,
+        test_ergonomics_and_grad_release,
     ):
         try:
             fn()

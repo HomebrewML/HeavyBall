@@ -476,6 +476,8 @@ class SGD(Elementwise):
 
 
 class AdamW(Elementwise):
+    """AdamW with decoupled weight decay and optional TrueGrad second-moment grafting."""
+
     body = (adam,)
 
     def __init__(self, params, lr=0.0025, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, **options):
@@ -501,6 +503,8 @@ class AdamC(Elementwise):
 
 
 class UnscaledAdamW(Elementwise):
+    """AdamW whose normalized EMA direction is rescaled by the root second moment."""
+
     body = (unscaled_adam,)
 
     def __init__(self, params, lr=0.0025, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, **options):
@@ -508,6 +512,8 @@ class UnscaledAdamW(Elementwise):
 
 
 class ADOPT(Elementwise):
+    """ADOPT (arXiv:2411.02853): first gradient seeds RMS, then momentum normalized by the previous second moment."""
+
     body = (adopt,)
 
     def __init__(self, params, lr=0.0025, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, **options):
@@ -515,6 +521,8 @@ class ADOPT(Elementwise):
 
 
 class NAdam(Elementwise):
+    """NAdam with PyTorch's momentum decay schedule and optional decoupled weight decay."""
+
     body = (nadam,)
 
     def __init__(
@@ -538,6 +546,8 @@ class NAdam(Elementwise):
 
 
 class AdEMAMix(Elementwise):
+    """AdEMAMix (arXiv:2409.03137): fast and slow gradient EMAs combined before RMS normalization."""
+
     body = (ademamix,)
 
     def __init__(
@@ -565,6 +575,8 @@ class RMSprop(Elementwise):
 
 
 class LaProp(Elementwise):
+    """LaProp (arXiv:2002.04839): EMA over RMS-normalized gradients, with optional TrueGrad grafting."""
+
     body = (laprop,)
 
     def __init__(self, params, lr=0.0025, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, **options):
@@ -572,14 +584,20 @@ class LaProp(Elementwise):
 
 
 class SignLaProp(LaProp):
+    """LaProp followed by leaf-norm-preserving coordinatewise sign projection."""
+
     body = (laprop, sign)
 
 
 class OrthoLaProp(LaProp):
+    """LaProp with OrthoGrad applied before moment updates."""
+
     body = (orthograd, laprop)
 
 
 class LaPropOrtho(LaProp):
+    """LaProp with OrthoGrad applied after moment updates."""
+
     body = (laprop, orthograd)
 
 

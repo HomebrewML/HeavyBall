@@ -1,7 +1,7 @@
   cff-version: 1.2.0
   message: "If you use HeavyBall in your research, please cite it as below."
   title: HeavyBall
-  abstract: "CUDA GPU-only, compile-first PyTorch optimizer library with 47 composable optimizers, FSDP2/HSDP cross-layer matrix sharding, and typed TrueGrad/SNAT backward statistics."
+  abstract: "CUDA GPU-only, compile-first PyTorch optimizer library with composable optimizers, FSDP2/HSDP cross-layer matrix sharding, and TrueGrad/SNAT backward statistics."
   type: software
   authors:
     - family-names: Nestler

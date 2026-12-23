@@ -82,8 +82,7 @@ def newton_schulz(g, eps=1e-7, dtype=None):
     tall = x.shape[-2] > x.shape[-1]
     if tall:
         x = x.mT
-    # Fused baddbmm/addmm + masked diagonal add avoids in-place diagonal mutation and cuts Inductor
-    # compile time and kernel count compared to `y.diagonal().add_()`.
+    # Avoid in-place diagonal mutation so Inductor fuses the polynomial update cleanly.
     diag = torch.eye(x.shape[-2], dtype=torch.bool, device=x.device)
     mm = torch.baddbmm if x.ndim == 3 else torch.addmm
     for a, b, c in NEWTON_SCHULZ:
@@ -468,18 +467,26 @@ class SOAP(SOAPBase):
 
 
 class KLSOAP(SOAP):
+    """SOAP using KL-Shampoo coupled whitened Kronecker factors."""
+
     kl = True
 
 
 class HeavySOAP(SOAP):
+    """SOAP that transports the diagonal RMS second moment through squared basis overlaps on refresh."""
+
     heavy = True
 
 
 class HeavyKLSOAP(SOAP):
+    """KLSOAP with squared-overlap second-moment transport on basis refresh."""
+
     kl = heavy = True
 
 
 class SOAPNAdam(SOAPBase):
+    """SOAP with NAdam inside the eigenbasis."""
+
     inner = staticmethod(nadam)
 
     def __init__(
@@ -499,10 +506,14 @@ class SOAPNAdam(SOAPBase):
 
 
 class HeavySOAPNAdam(SOAPNAdam):
+    """SOAPNAdam with squared-overlap second-moment transport on basis refresh."""
+
     heavy = True
 
 
 class SOAPAdEMAMix(SOAPBase):
+    """SOAP with AdEMAMix inside the eigenbasis."""
+
     inner = staticmethod(ademamix)
 
     def __init__(
@@ -524,6 +535,8 @@ class SOAPAdEMAMix(SOAPBase):
 
 
 class HeavySOAPAdEMAMix(SOAPAdEMAMix):
+    """SOAPAdEMAMix with squared-overlap second-moment transport on basis refresh."""
+
     heavy = True
 
 
@@ -534,6 +547,8 @@ class SOLP(SOAP):
 
 
 class HeavySOLP(SOLP):
+    """SOLP with squared-overlap second-moment transport on basis refresh."""
+
     heavy = True
 
 
@@ -545,6 +560,8 @@ class KLShampoo(SOAP):
 
 
 class HeavyKLShampoo(KLShampoo):
+    """KL-Shampoo with heavy-mode zeroing of sub-epsilon eigenvalues in factor updates."""
+
     heavy = True
 
 

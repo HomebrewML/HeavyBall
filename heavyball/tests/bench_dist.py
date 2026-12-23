@@ -2,6 +2,7 @@
 HSDP 2x2, FSDP 4, and replicated for MuonAdamW and SOAP."""
 
 import argparse
+import json
 import os
 import time
 
@@ -101,6 +102,7 @@ def main():
     parser.add_argument("--settings", nargs="+", default=["hsdp2x2", "fsdp4", "replicated"])
     parser.add_argument("--sharded", choices=["true", "false", "both"], default="both")
     parser.add_argument("--mode", choices=["optimizer", "snat", "both"], default="optimizer")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
@@ -114,13 +116,38 @@ def main():
                     total, opt_ms, mem_mb = timed_setting(opt_name, mesh_map[setting_name], sharded, args)
                     torch.cuda.empty_cache()
                     if rank == 0:
-                        print(
-                            f"BENCH_DIST optimizer={opt_name} setting={setting_name} cross_layer_sharding={sharded} "
-                            f"layers={args.layers} side={args.side} world={dist.get_world_size()} "
-                            f"step_ms={total:.2f} optimizer_ms={opt_ms:.2f} peak_mem_mb={mem_mb:.1f} "
-                            f"device={torch.cuda.get_device_name()} torch={torch.__version__} cuda={torch.version.cuda} mode={heavyball.MODE}",
-                            flush=True,
-                        )
+                        if args.json:
+                            print(
+                                "BENCH_DIST_JSON="
+                                + json.dumps(
+                                    {
+                                        "kind": "optimizer",
+                                        "optimizer": opt_name,
+                                        "setting": setting_name,
+                                        "cross_layer_sharding": sharded,
+                                        "layers": args.layers,
+                                        "side": args.side,
+                                        "world": dist.get_world_size(),
+                                        "step_ms": round(total, 4),
+                                        "optimizer_ms": round(opt_ms, 4),
+                                        "peak_mem_mb": round(mem_mb, 2),
+                                        "device": torch.cuda.get_device_name(),
+                                        "torch": torch.__version__,
+                                        "cuda": torch.version.cuda,
+                                        "mode": heavyball.MODE,
+                                    },
+                                    sort_keys=True,
+                                ),
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"BENCH_DIST optimizer={opt_name} setting={setting_name} cross_layer_sharding={sharded} "
+                                f"layers={args.layers} side={args.side} world={dist.get_world_size()} "
+                                f"step_ms={total:.2f} optimizer_ms={opt_ms:.2f} peak_mem_mb={mem_mb:.1f} "
+                                f"device={torch.cuda.get_device_name()} torch={torch.__version__} cuda={torch.version.cuda} mode={heavyball.MODE}",
+                                flush=True,
+                            )
     if args.mode in ("snat", "both"):
         for setting_name in ("hsdp2x2", "fsdp4"):
             if setting_name not in args.settings:
@@ -129,14 +156,39 @@ def main():
                 bwd_ms, solves_r0, total_solves, mem_mb = timed_snat(mesh_map[setting_name], distributed, args)
                 torch.cuda.empty_cache()
                 if rank == 0:
-                    print(
-                        f"BENCH_SNAT_DIST distributed={distributed} setting={setting_name} "
-                        f"layers={args.layers} side={args.side} world={dist.get_world_size()} "
-                        f"bwd_ms={bwd_ms:.2f} solves_rank0={solves_r0} total_solves={total_solves} "
-                        f"peak_mem_mb={mem_mb:.1f} device={torch.cuda.get_device_name()} "
-                        f"torch={torch.__version__} cuda={torch.version.cuda} mode={heavyball.MODE}",
-                        flush=True,
-                    )
+                    if args.json:
+                        print(
+                            "BENCH_DIST_JSON="
+                            + json.dumps(
+                                {
+                                    "kind": "snat",
+                                    "distributed": distributed,
+                                    "setting": setting_name,
+                                    "layers": args.layers,
+                                    "side": args.side,
+                                    "world": dist.get_world_size(),
+                                    "bwd_ms": round(bwd_ms, 4),
+                                    "solves_rank0": solves_r0,
+                                    "total_solves": total_solves,
+                                    "peak_mem_mb": round(mem_mb, 2),
+                                    "device": torch.cuda.get_device_name(),
+                                    "torch": torch.__version__,
+                                    "cuda": torch.version.cuda,
+                                    "mode": heavyball.MODE,
+                                },
+                                sort_keys=True,
+                            ),
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"BENCH_SNAT_DIST distributed={distributed} setting={setting_name} "
+                            f"layers={args.layers} side={args.side} world={dist.get_world_size()} "
+                            f"bwd_ms={bwd_ms:.2f} solves_rank0={solves_r0} total_solves={total_solves} "
+                            f"peak_mem_mb={mem_mb:.1f} device={torch.cuda.get_device_name()} "
+                            f"torch={torch.__version__} cuda={torch.version.cuda} mode={heavyball.MODE}",
+                            flush=True,
+                        )
     dist.destroy_process_group()
 
 

@@ -21,22 +21,20 @@ from torch.distributed.tensor import DTensor, Shard
 from .sharding import AllGatherExchange, Exchange, layout, rank, world
 
 MODE = "max-autotune-no-cudagraphs"
-# Explicit public Inductor options matching `max-autotune-no-cudagraphs` without calling private APIs.
+# Equivalent to MODE ("max-autotune-no-cudagraphs") so combo-kernel options can be merged.
 MODE_OPTIONS = {
     "max_autotune": True,
     "coordinate_descent_tuning": True,
     "triton.cudagraphs": False,
 }
-# Inductor only pairs kernels that share a buffer and only merges kernels of different sizes through
-# combo kernels, which are off by default. 250 max args is optimal on PyTorch 2.16+cu135 (512/1024 regress).
+# Enable combo kernels to fuse independent same-step elementwise ops across shapes
+# while preserving Inductor's default peak-memory guard (`combo_kernel_peak_memory_pct_threshold=0.05`).
 COMBO = {
     "combo_kernels": True,
     "combo_kernel_max_num_nodes": 512,
     "combo_kernel_max_num_args": 250,
     "combo_kernel_allow_mixed_sizes": 2,
     "combo_kernel_max_distance": -1,
-    "combo_kernel_peak_memory_increase_gb": None,
-    "combo_kernel_peak_memory_pct_threshold": None,
 }
 # State storage by name: the parameter's own wide dtype, or bf16, or bf16 with eight more bits of each
 # fp32 word kept in an int8 beside it (three bytes a value, fifteen fraction bits).
@@ -64,6 +62,15 @@ TRUEGRAD = StatKey("sum_grad_squared", "wide", "shard", "sample_weighted_mean")
 SNAT_KEY = StatKey("snat", "wide", "shard", "owner_solve")
 
 
+def _format_bytes(nbytes: int) -> str:
+    value = float(nbytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{nbytes} B"
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionSummary:
     """Zero-allocation execution and persistent-state summary produced on `meta` tensors."""
@@ -78,6 +85,26 @@ class ExecutionSummary:
     whole_leaf_count: int
     elementwise_leaf_count: int
     compile_mode: str
+
+    def __str__(self) -> str:
+        lines = [
+            f"ExecutionSummary (compile_mode={self.compile_mode})",
+            f"  leaves: {len(self.per_param_state_bytes)} total "
+            f"({self.whole_leaf_count} whole-matrix, {self.elementwise_leaf_count} elementwise)",
+            f"  persistent_state: {_format_bytes(self.persistent_state_bytes)}",
+            f"  estimated_workspace: {_format_bytes(self.estimated_workspace_bytes)}",
+        ]
+        if len(self.owner_loads) > 1 or any(self.owner_loads):
+            total_load = sum(self.owner_loads)
+            if total_load > 0 and len(self.owner_loads) > 1:
+                avg = total_load / len(self.owner_loads)
+                imbalance = max(self.owner_loads) / avg
+                lines.append(f"  owner_loads: {list(self.owner_loads)} (max/mean={imbalance:.2f}x)")
+            else:
+                lines.append(f"  owner_loads: {list(self.owner_loads)}")
+        if self.required_stats:
+            lines.append(f"  required_stats: {', '.join(sk.name for sk in self.required_stats)}")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,8 +227,7 @@ def promote(x: Tensor | Stored | _BatchEntry) -> Tensor:
     if isinstance(x, _BatchEntry):
         x = x.buf
     if isinstance(x, Stored):
-        # Add the 8-bit correction arithmetically (avoiding int32->fp32 bitcast views that Inductor's
-        # matmul templates misclassify as int32 through PyTorch 2.16).
+        # Reconstruct arithmetically; Inductor matmul templates misclassify int32->fp32 bitcast views as int32.
         word = x.value.view(torch.int16).to(torch.int32)
         exp = (word >> 7) & 0xFF
         corr = (x.correction.to(torch.int32) & 0xFF).to(torch.float32) * torch.exp2(
@@ -303,20 +329,6 @@ def _copy_batch_back(targets: Sequence[Tensor | Stored], buf: Tensor | Stored) -
     else:
         for k, target in enumerate(targets):
             target.copy_(buf[k])
-
-
-def store_batch(targets: Sequence[Tensor | Stored], value: Tensor) -> None:
-    """Round a stacked tensor `(B, *shape)` once if needed and copy each slice into `targets`."""
-    if isinstance(targets[0], Stored):
-        vals, corrs = _pack_bf16_ecc(value)
-        for k, target in enumerate(targets):
-            target.value.copy_(vals[k])
-            target.correction.copy_(corrs[k])
-        return
-    if targets[0].dtype is torch.bfloat16 and value.dtype is not torch.bfloat16:
-        value = stochastic_round(value)
-    for k, target in enumerate(targets):
-        target.copy_(value[k])
 
 
 def leaf_sum(x: Tensor, leaf: Leaf) -> Tensor:
@@ -685,12 +697,7 @@ class Optimizer(torch.optim.Optimizer):
             self._loads[owner] += costs[i]
 
     def _clear_fast_grads(self) -> None:
-        cache = self._last_step
-        if cache is not None:
-            for slots in cache.grad_slots:
-                for slot in slots:
-                    cache.args[slot] = None
-            self._last_step = None
+        self._last_step = None
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         merged = {**self.defaults, **{key: value for key, value in param_group.items() if key != "params"}}
@@ -735,10 +742,6 @@ class Optimizer(torch.optim.Optimizer):
                     value = getattr(param, name, None)
                     if value is not None:
                         setattr(param, name, None) if set_to_none else value.zero_()
-        if set_to_none and self._last_step is not None:
-            for slots in self._last_step.grad_slots:
-                for slot in slots:
-                    self._last_step.args[slot] = None
 
     def gradient(self, param: Tensor, group: Mapping[str, Any]) -> Tensor:
         return local(param.grad if group.get("gradient", "grad") == "grad" else param.snat)
@@ -1204,7 +1207,12 @@ class Optimizer(torch.optim.Optimizer):
                     if tuple(cell_map) + tuple(consts) != cached.cell_names[j] or consts != cached.consts[j]:
                         all_same = False
                 if all_same:
-                    cached.fn(*cached.args)
+                    try:
+                        cached.fn(*cached.args)
+                    finally:
+                        for slots in cached.grad_slots:
+                            for slot in slots:
+                                cached.args[slot] = None
                     return loss
                 self._clear_fast_grads()
                 return self._step_plans(
@@ -1415,7 +1423,13 @@ class Optimizer(torch.optim.Optimizer):
                 c_narrow.append(narrow_wide)
                 c_grad_slots.append(grad_slots)
         compiled = self._compiled_for(tuple(keys), tuple(plan))
-        compiled(*flat_args)
+        try:
+            compiled(*flat_args)
+        finally:
+            if fast_ok:
+                for slots in c_grad_slots:
+                    for slot in slots:
+                        flat_args[slot] = None
         if fast_ok:
             self._last_step = _FastCache(
                 groups=c_groups,
@@ -1575,6 +1589,23 @@ class SAM(torch.optim.Optimizer):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         self.optimizer.load_state_dict(state_dict)
 
+    def init_state(self) -> None:
+        if hasattr(self.optimizer, "init_state"):
+            self.optimizer.init_state()
+
+    def summary(self, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(self.optimizer, "summary"):
+            return self.optimizer.summary(*args, **kwargs)
+        raise AttributeError(f"{type(self.optimizer).__name__} does not implement summary()")
+
+    def train(self, mode: bool = True) -> "SAM":
+        if hasattr(self.optimizer, "train"):
+            self.optimizer.train(mode)
+        return self
+
+    def eval(self) -> "SAM":
+        return self.train(False)
+
 
 class SplitOpt(torch.optim.Optimizer):
     """Run one optimizer per spec `{"params": ..., "optimizer": cls, **kwargs}`."""
@@ -1610,3 +1641,17 @@ class SplitOpt(torch.optim.Optimizer):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         for optimizer, saved in zip(self.optimizers, state_dict["optimizers"], strict=True):
             optimizer.load_state_dict(saved)
+
+    def init_state(self) -> None:
+        for optimizer in self.optimizers:
+            if hasattr(optimizer, "init_state"):
+                optimizer.init_state()
+
+    def train(self, mode: bool = True) -> "SplitOpt":
+        for optimizer in self.optimizers:
+            if hasattr(optimizer, "train"):
+                optimizer.train(mode)
+        return self
+
+    def eval(self) -> "SplitOpt":
+        return self.train(False)

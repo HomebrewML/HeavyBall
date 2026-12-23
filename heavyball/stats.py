@@ -903,6 +903,12 @@ class StatsHandle:
             handle.remove()
         self.handles = []
 
+    def __enter__(self) -> "StatsHandle":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.remove()
+
 
 def attach(
     model: nn.Module,
