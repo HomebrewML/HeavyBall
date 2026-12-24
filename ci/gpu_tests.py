@@ -211,6 +211,8 @@ def destroy_all(extra_ids=()):
 
 
 def teardown():
+    if not API_KEY:
+        return
     destroy_all(get_instances())
 
 

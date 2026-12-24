@@ -92,7 +92,10 @@ def _plot_portfolio(single_rows: list[dict[str, Any]], out_path: Path) -> None:
     for row in single_rows:
         if row.get("cache_warm"):
             continue
-        by_key[(row["backend"], row["optimizer"])].append(row)
+        opt_label = row["optimizer"]
+        if row["backend"] == "heavyball" and row["optimizer"] == "SOAP" and row.get("max_precond_dim"):
+            opt_label = f"SOAP (d≤{row['max_precond_dim']})"
+        by_key[(row["backend"], opt_label)].append(row)
 
     preferred = [
         "SGD",
@@ -102,6 +105,7 @@ def _plot_portfolio(single_rows: list[dict[str, Any]], out_path: Path) -> None:
         "AdEMAMix",
         "MuonAdamW",
         "SPlus",
+        "SOAP (d≤1024)",
         "SOAP",
         "OnlineKLShampoo",
         "PSGDKron",
@@ -597,12 +601,106 @@ def _plot_stats(stats_rows: list[dict[str, Any]], out_path: Path) -> None:
     plt.close(fig)
 
 
+def _plot_ablations(ablation_rows: list[dict[str, Any]], out_path: Path) -> None:
+    prec_rows = [r for r in ablation_rows if r.get("track") == "precision"]
+    opt_rows = [r for r in ablation_rows if r.get("track") == "optimizers"]
+    if not prec_rows and not opt_rows:
+        raise ValueError("No precision or optimizer ablation records found in --ablations JSONL")
+
+    fig, (ax_p, ax_o) = plt.subplots(1, 2, figsize=(14.4, 5.6))
+
+    prec_styles = [
+        ("fp32_baseline", "fp32 weights + fp32 state (ref)", INK, "--", 2.3),
+        ("torch_bf16_fused", "PyTorch bf16 AdamW fused", CORAL, "-", 2.0),
+        ("hb_bf16_sr", "HB4 bf16 (SR)", MINT, "-", 1.8),
+        ("hb_fp16_sr", "HB4 fp16 (SR)", AMBER, "-", 1.8),
+        ("hb_bf16+8_sr", "HB4 bf16+8 (SR)", SLATE, "-.", 1.8),
+        ("hb_bf16+8_mw8", "HB4 bf16+8 + master(bf16+8)", PLUM, "-", 2.0),
+        ("hb_bf16+8_mw16", "HB4 bf16+8 + master(bf16+16)", TEAL, "-", 2.2),
+    ]
+    prec_map = {r["name"]: r for r in prec_rows}
+    for key, label, color, ls, lw in prec_styles:
+        rec = prec_map.get(key)
+        if not rec:
+            continue
+        xs = [pt["step"] for pt in rec["curve"]]
+        ys = [pt["val_loss"] for pt in rec["curve"]]
+        ax_p.plot(
+            xs,
+            ys,
+            color=color,
+            linestyle=ls,
+            linewidth=lw,
+            label=f"{label}  ({rec['final_val_loss']:.4f}, {rec['total_mem_mb']:.1f} MiB)",
+        )
+    ax_p.set_xlabel("Training step")
+    ax_p.set_ylabel("Held-out validation cross-entropy loss (lower is better)")
+    ax_p.set_title("A. Low-LR Precision & Transparent Master-Weight Ablation (lr=3e-4 → 3e-5)")
+    ax_p.legend(loc="upper right", fontsize=7.6, frameon=True, facecolor="white", framealpha=0.95)
+    ax_p.grid(True)
+
+    opt_styles = [
+        ("SOAP", TEAL, "-", 2.2),
+        ("PSGDNS4", "#a855f7", "--", 1.9),
+        ("PSGDKron", PLUM, "-", 1.9),
+        ("AdEMAMix", "#9ca3af", "-.", 1.7),
+        ("AdamW", SLATE, "--", 2.0),
+        ("AdamW+TrueGrad", MINT, "-", 1.9),
+        ("AdamW+SNAT", CORAL, "-", 1.9),
+        ("OnlineKLShampoo", "#0ea5e9", "-.", 1.7),
+        ("SFAdamW", "#4b5563", ":", 1.8),
+        ("MuonAdamW", BLUE, "-", 2.0),
+        ("SPlus", AMBER, "-", 1.8),
+    ]
+    opt_map = {r["name"]: r for r in opt_rows}
+    for name, color, ls, lw in opt_styles:
+        rec = opt_map.get(name)
+        if not rec:
+            continue
+        xs = [pt["step"] for pt in rec["curve"]]
+        ys = [pt["val_loss"] for pt in rec["curve"]]
+        ax_o.plot(
+            xs,
+            ys,
+            color=color,
+            linestyle=ls,
+            linewidth=lw,
+            label=f"{name}  (best {rec['best_val_loss']:.3f})",
+        )
+    ax_o.axvline(128, color="#cbd5e1", linestyle=":", linewidth=1.1, zorder=1)
+    ax_o.axvline(256, color="#cbd5e1", linestyle=":", linewidth=1.1, zorder=1)
+    ax_o.text(124, 3.60, "1 ep", fontsize=7.6, color=MUTED, va="bottom", ha="right")
+    ax_o.text(252, 3.60, "2 ep", fontsize=7.6, color=MUTED, va="bottom", ha="right")
+    ax_o.set_xlabel("Training step (4,096 seqs, batch=32 → 128 steps/epoch)")
+    ax_o.set_ylabel("Held-out validation cross-entropy loss (lower is better)")
+    ax_o.set_title("B. Multi-Family Optimizer + TrueGrad / SNAT Convergence (bf16+8, master=True)")
+    ax_o.legend(loc="upper right", ncol=2, fontsize=7.4, frameon=True, facecolor="white", framealpha=0.95)
+    ax_o.grid(True)
+
+    sample = (prec_rows or opt_rows)[0]
+    fig.suptitle(
+        f"HeavyBall 4 Convergence Ablations — 4×256 SwiGLU Causal LM ({sample['params'] / 1e6:.1f}M params)",
+        fontsize=12.6,
+        fontweight="bold",
+        y=0.98,
+    )
+    _footer(
+        fig,
+        f"Hardware: 1× {sample['device']} | PyTorch {sample['torch']} (CUDA {sample['cuda']}) | "
+        f"mode={sample['mode']} | Identical seed, data stream, and warmup+cosine schedule.",
+    )
+    fig.tight_layout(rect=(0.0, 0.04, 1.0, 0.93))
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--single", type=Path, default=None)
     parser.add_argument("--storage", type=Path, default=None)
     parser.add_argument("--dist", type=Path, default=None)
     parser.add_argument("--stats", type=Path, default=None)
+    parser.add_argument("--ablations", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("assets"))
     args = parser.parse_args()
 
@@ -616,6 +714,8 @@ def main() -> None:
         _plot_distributed(_load_jsonl(args.dist, "BENCH_DIST_JSON="), args.out_dir / "distributed_scaling.png")
     if args.stats:
         _plot_stats(_load_jsonl(args.stats, "BENCH_STATS="), args.out_dir / "stats_benchmarks.png")
+    if args.ablations:
+        _plot_ablations(_load_jsonl(args.ablations, "HB_ABLATION="), args.out_dir / "convergence_ablations.png")
 
 
 if __name__ == "__main__":

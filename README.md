@@ -159,6 +159,8 @@ set_state_dict(model, opt, model_state_dict=state["model"], optim_state_dict=sta
 | `MuonAdamW` (opt step) | `fsdp4` | **38.60 ms** `[38.59, 40.03]` | 39.53 ms `[38.35, 40.14]` | 67.37 ms `[65.09, 67.46]` | **1.75×** |
 | `MuonAdamW` (opt step) | `replicated` | **27.14 ms** `[27.05, 27.20]` | 95.60 ms `[92.50, 95.94]` | 27.13 ms `[27.09, 27.14]` | **1.00×** (zero overhead) |
 
+> **Production FSDP2 & `torch.compile` note:** Verified on a 4-GPU **478.2M-param** (`16×1536`) SwiGLU Transformer combining `fully_shard`, `torch.compile(block)`, `checkpoint(..., use_reentrant=False)`, `clip_grad_norm_`, `CosineAnnealingLR` (0 optimizer recompiles), and `storage_dtype="bfloat16+8", master_weights=True` (`AdamW` `5.16 ms` opt step / `1,687 MiB/GPU`, `MuonAdamW` `2,361 MiB/GPU`, `SOAP` `4,708 MiB/GPU`), plus bit-identical DCP `save → init_state() → load` continuation. When cold-compiling large second-order optimizers across multiple GPUs, reuse a persistent `TORCHINDUCTOR_CACHE_DIR` and pass `timeout=datetime.timedelta(minutes=30)` to `dist.init_process_group("nccl", ...)` so asymmetric per-rank autotuning never trips PyTorch's default 10-minute NCCL watchdog.
+
 ---
 
 ## Analytical Backward Statistics (`TrueGrad` & `SNAT`)
@@ -214,7 +216,15 @@ with heavyball.step_in_backward(opt):
         model(batch).backward()  # updates each leaf and frees param.grad in-flight
 ```
 
-On a 16-layer `1024×1024` MLP (`bfloat16`), `step_in_backward` reduces peak VRAM from `264.2 MiB` to `204.3 MiB` (**59.9 MiB saved**, `-83%` gradient peak overhead) with 1 shared compiled kernel across identical layers. Incompatible setups (whole-leaf matrix optimizers, `Modal` optimizers, `SAM`, step-dependent schedules, or backward-stat reads) fail fast with `ValueError`.
+`step_in_backward` compiles **1 shared kernel** across all identical-shape layers (compatible with `torch.compile(model)` and `master_weights=True`), trading per-leaf kernel fusion for near-complete gradient peak VRAM elimination (*1× RTX 4090, `1024×1024` `bfloat16` MLP, `storage_dtype="bfloat16+8", master_weights=True`, 3 fresh processes*):
+
+| Depth | Standard Peak VRAM | `step_in_backward` Peak VRAM | VRAM Saved | Standard Step | `step_in_backward` Step | Compiled Graphs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 layers | 104.2 MiB | **90.5 MiB** | `-13.8 MiB` (`-13.2%`) | 1.33 ms | 2.52 ms | 1 |
+| 16 layers | 200.2 MiB | **170.7 MiB** | `-29.5 MiB` (`-14.7%`) | 3.54 ms | 4.69 ms | 1 |
+| 32 layers | 392.2 MiB | **331.2 MiB** | `-61.0 MiB` (`-15.5%`) | 4.67 ms | 9.08 ms | 1 |
+
+Incompatible setups (whole-leaf matrix optimizers, `Modal` optimizers, `SAM`, step-dependent schedules, or backward-stat reads) fail fast with `ValueError`.
 
 ---
 
@@ -269,6 +279,21 @@ opt = AdamW(model.parameters(), lr=1e-3, post=soft_clip(1.0))
 
 ---
 
+## Convergence Ablations
+
+![HeavyBall 4 Convergence Ablations](assets/convergence_ablations.png)
+
+*4×256 SwiGLU Causal LM (`3.4M` params, `seq=128, batch=32`, identical seed, data stream, and warmup+cosine LR schedule), 1× NVIDIA GeForce RTX 4090, `PyTorch 2.16.0+cu135`:*
+
+- **Low-LR precision & master-weight ablation (Panel A, 1,000 steps, `lr=3e-4 → 3e-5`, `weight_decay=0.1`):**
+  - `PyTorch bf16 AdamW (fused)` stalls at **`3.9819`** (`+0.1118` nats worse than `fp32` baseline **`3.8701`**) due to round-to-nearest `bfloat16` weight swamping.
+  - HeavyBall deterministic SR (`storage_dtype="bfloat16"` / `"float16"`) drops the gap from `+0.1118` to **`+0.0002`** (`3.8703` / `3.8705`) in the exact same **`19.3 MiB`** footprint (**-50%** vs `fp32`'s `38.7 MiB`).
+  - HeavyBall `storage_dtype="bfloat16+8"` + `master_weights="bfloat16+8"` reaches **`3.8702`** (`29.0 MiB`), and `master_weights=True` (`bfloat16+16`) reaches **`3.8701`** (**`+0.00003` nats** vs full `fp32`, `32.2 MiB`).
+- **Multi-family optimizer + `TrueGrad` / `SNAT` convergence (Panel B, 800 steps, `storage_dtype="bfloat16+8", master_weights=True`):**
+  - Second-order Kronecker methods reach the lowest held-out loss in ~2 epochs (`SOAP`: **`3.678`**, `PSGDNS4`: **`3.685`**, `PSGDKron`: **`3.710`**) ahead of first-order baselines (`AdEMAMix`: `3.721`, `AdamW`: `3.722`), while analytical `AdamW + TrueGrad` (`3.724`) and `AdamW + SNAT` (`3.726`) converge cleanly end-to-end and `SFAdamW` (`3.844`) resists multi-epoch overfitting across all 6 epochs.
+
+---
+
 ## Optimizer Portfolio Benchmarks
 
 ![HeavyBall 4 Optimizer Portfolio](assets/optimizer_portfolio.png)
@@ -287,6 +312,7 @@ opt = AdamW(model.parameters(), lr=1e-3, post=soft_clip(1.0))
 | HeavyBall | `MuonAdamW` | 2.15 `[2.13, 2.19]` | 6.57 | 110 | 64.1 MiB |
 | HeavyBall | `PSGDNS4` | 3.72 `[3.72, 3.76]` | 7.91 | 272 | 86.2 MiB |
 | HeavyBall | `SPlus` | 9.07 `[9.06, 9.11]` | 11.75 | 67 | 756.1 MiB |
+| HeavyBall | `SOAP` (`max_precond_dim=1024`) | **18.82** `[18.79, 19.30]` | 21.99 | 55 | 172.1 MiB |
 | HeavyBall | `PSGDKron` | 23.90 `[23.80, 23.91]` | 27.76 | 782 | 250.1 MiB |
 | HeavyBall | `OnlineKLShampoo` | 53.37 `[53.37, 53.39]` | 55.21 | 375 | 250.2 MiB |
 | HeavyBall | `SOAP` (`max_precond_dim=10000`) | 78.05 `[75.95, 81.40]` | 76.91 | 69 | 500.1 MiB |
@@ -296,16 +322,23 @@ opt = AdamW(model.parameters(), lr=1e-3, post=soft_clip(1.0))
 ```bash
 # Single-GPU portfolio & storage precision / master weights
 python3 -m heavyball.tests.bench_compare --backend heavyball --optimizer AdamW --layers 4 --width 512 --dtype bfloat16 --storage float32
+python3 -m heavyball.tests.bench_compare --backend heavyball --optimizer SOAP --layers 4 --width 512 --dtype bfloat16 --storage float32 --max-precond-dim 1024
 python3 -m heavyball.tests.bench_compare --backend heavyball --optimizer AdamW --layers 8 --width 1024 --batch 2 --dtype bfloat16 --storage bfloat16+8 --master-weights bfloat16+16
 
-# 4-GPU FSDP2 / HSDP cross-layer sharding & distributed SNAT
-torchrun --standalone --nproc-per-node=4 -m heavyball.tests.bench_dist --optimizers MuonAdamW SOAP --sharded all --snat
+# Low-LR precision/master-weight & multi-family convergence ablations + step_in_backward sweep
+python3 -m heavyball.tests.bench_ablations --track precision --steps 1000 --eval-every 50 --lr 3e-4
+python3 -m heavyball.tests.bench_ablations --track optimizers --steps 800 --eval-every 40
+python3 -m heavyball.tests.bench_ablations --track hooks
+
+# 4-GPU FSDP2 / HSDP cross-layer sharding, distributed SNAT & production seams
+torchrun --standalone --nproc-per-node=4 -m heavyball.tests.bench_dist --optimizers MuonAdamW SOAP --sharded all --mode both
+torchrun --standalone --nproc-per-node=4 -m heavyball.tests.test_production_seams --mode dist
 
 # Analytical TrueGrad & SNAT backward statistics
 python3 -m heavyball.tests.bench_stats --case transformer --mode both --dtype bfloat16
 
 # Regenerate all charts from collected JSONL logs
-python3 heavyball/tests/plot_benchmarks.py --single single_gpu.jsonl --storage storage.jsonl --dist dist.jsonl --stats stats.jsonl --out-dir assets
+python3 heavyball/tests/plot_benchmarks.py --single single_gpu.jsonl --storage storage.jsonl --dist dist.jsonl --stats stats.jsonl --ablations ablations.jsonl --out-dir assets
 ```
 
 ---
