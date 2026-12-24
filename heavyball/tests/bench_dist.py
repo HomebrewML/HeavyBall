@@ -1,5 +1,5 @@
-"""Cross-layer sharding benchmark on 4 GPUs: compare `cross_layer_sharding=True` vs `False` under
-HSDP 2x2, FSDP 4, and replicated for MuonAdamW and SOAP."""
+"""Cross-layer sharding benchmark on 4 GPUs: compare `cross_layer_sharding="shard"`, `"world"`,
+and `False` under HSDP 2x2, FSDP 4, and replicated for MuonAdamW and SOAP."""
 
 import argparse
 import json
@@ -100,7 +100,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--optimizers", nargs="+", default=["MuonAdamW", "SOAP"])
     parser.add_argument("--settings", nargs="+", default=["hsdp2x2", "fsdp4", "replicated"])
-    parser.add_argument("--sharded", choices=["true", "false", "both"], default="both")
+    parser.add_argument("--sharded", choices=["shard", "world", "false", "all"], default="all")
     parser.add_argument("--mode", choices=["optimizer", "snat", "both"], default="optimizer")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -109,7 +109,8 @@ def main():
     rank = dist.get_rank()
     mesh_map = {"hsdp2x2": (2, 2), "fsdp4": (4,), "replicated": ()}
     if args.mode in ("optimizer", "both"):
-        modes = [True, False] if args.sharded == "both" else [args.sharded == "true"]
+        mode_map: dict[str, bool | str] = {"shard": "shard", "world": "world", "false": False}
+        modes: list[bool | str] = ["shard", "world", False] if args.sharded == "all" else [mode_map[args.sharded]]
         for opt_name in args.optimizers:
             for setting_name in args.settings:
                 for sharded in modes:

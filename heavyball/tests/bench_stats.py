@@ -5,7 +5,6 @@ Run in fresh processes for before/after comparisons:
 """
 
 import argparse
-import inspect
 import json
 import statistics
 import time
@@ -72,17 +71,14 @@ class DualNormModel(nn.Module):
         return x.float().square().mean()
 
 
-def _make_handle(model: nn.Module, mode: str, granularity: str | None) -> heavyball.StatsHandle:
+def _make_handle(model: nn.Module, mode: str) -> heavyball.StatsHandle | None:
+    if mode == "none":
+        return None
     producers = []
-    tg_kw: dict[str, object] = {}
-    sn_kw: dict[str, object] = {}
-    if granularity is not None and "granularity" in inspect.signature(heavyball.TrueGrad).parameters:
-        tg_kw["granularity"] = granularity
-        sn_kw["granularity"] = granularity
     if mode in ("truegrad", "both"):
-        producers.append(heavyball.TrueGrad(**tg_kw))
+        producers.append(heavyball.TrueGrad())
     if mode in ("snat", "both"):
-        producers.append(heavyball.SNAT(0.1, **sn_kw))
+        producers.append(heavyball.SNAT(0.1))
     return heavyball.attach(model, producers)
 
 
@@ -110,9 +106,8 @@ def _build(case: str, dtype: torch.dtype):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--case", choices=("transformer", "tied", "conv2d", "dual"), required=True)
-    parser.add_argument("--mode", choices=("truegrad", "snat", "both"), default="both")
+    parser.add_argument("--mode", choices=("none", "truegrad", "snat", "both"), default="both")
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
-    parser.add_argument("--granularity", choices=("example", "token"), default=None)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--samples", type=int, default=5)
@@ -121,7 +116,7 @@ def main() -> None:
     assert torch.cuda.is_available()
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
     model, x = _build(args.case, dtype)
-    handle = _make_handle(model, args.mode, args.granularity)
+    handle = _make_handle(model, args.mode)
 
     def clear_stats():
         model.zero_grad(set_to_none=True)
@@ -156,7 +151,8 @@ def main() -> None:
         end.synchronize()
         times.append(start.elapsed_time(end) / args.repeats)
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
-    handle.remove()
+    if handle is not None:
+        handle.remove()
 
     print(
         "BENCH_STATS="
@@ -165,7 +161,6 @@ def main() -> None:
                 "case": args.case,
                 "mode": args.mode,
                 "dtype": args.dtype,
-                "granularity": args.granularity,
                 "cold_s": round(cold_s, 3),
                 "bwd_ms_median": round(statistics.median(times), 4),
                 "bwd_ms_range": [round(min(times), 4), round(max(times), 4)],

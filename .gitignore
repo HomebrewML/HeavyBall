@@ -131,4 +131,10 @@ dmypy.json
 
 # Editor / local working dirs
 .idea/
+.worktrees/
 transcripts/
+references/*
+!references/PINS.md
+snat/
+truegrad/
+WATCHDOG.yml
