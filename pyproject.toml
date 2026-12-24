@@ -4,21 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "heavyball"
-description = "Compile-first PyTorch optimizer library - AdamW, Muon, SOAP/Shampoo, PSGD, Schedule-Free, and 30+ more with torch.compile fusion and composable features"
-version = "3.2.1"
+description = "CUDA compile-first PyTorch optimizers with lossless master weights, native FSDP2/HSDP/TP cross-layer sharding, TrueGrad, and SNAT"
+version = "4.0.0"
 authors = [{ name = "HeavyBall Authors", email = "github.heavyball@nestler.sh" }]
 license = "BSD-2-Clause"
 license-files = ["LICENSE"]
-classifiers = ["Intended Audience :: Developers",
+classifiers = [
+    "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Natural Language :: English",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: GPU :: NVIDIA CUDA",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["opt-einsum>=3.4.0",
-    "torch>=2.2,<3.0",
-    "numpy>=2.3.4",
+dependencies = [
+    "torch>=2.16.0,<3.0.0",
 ]
 keywords = [
     "pytorch",
@@ -30,7 +31,6 @@ keywords = [
     "deep-learning",
     "machine-learning",
     "torch-compile",
-    "triton",
     "second-order",
     "mixed-precision",
     "memory-efficient",
@@ -48,17 +48,17 @@ keywords = [
     "preconditioning",
     "kronecker",
     "mars",
+    "snat",
+    "truegrad",
     "llm-training",
     "distributed",
     "fsdp",
-    "ddp",
 ]
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 
 [project.optional-dependencies]
-dev = ["pre-commit", "pytest", "hypothesis", "ruff", "matplotlib", "seaborn", "pandas", "typer", "optuna", "optunahub", "gpytorch", "scikit-learn", "tqdm"]
-tuning = ["optuna", "optunahub", "gpytorch", "scikit-learn", "pandas"]
+dev = ["pre-commit", "ruff", "absl-py", "opt-einsum", "numpy"]
 
 [project.urls]
 Homepage = "https://github.com/HomebrewML/HeavyBall"
@@ -67,17 +67,24 @@ tracker = "https://github.com/HomebrewML/HeavyBall/issues"
 
 [tool.ruff]
 line-length = 120
+extend-exclude = ["references", "snat", "truegrad"]
 
 [tool.ruff.lint]
-extend-select = ["I", "W"]
-ignore = ["E741"]
+extend-select = ["I", "W", "UP", "B", "SIM"]
+ignore = ["E741", "UP035", "B008", "B905"]
 preview = false
 
 [tool.ruff.lint.isort]
 relative-imports-order = "closest-to-furthest"
+combine-as-imports = true
+known-third-party = ["truegrad", "snat", "kron_torch", "heavyball32", "heavyball_main"]
 
 [tool.ruff.format]
 preview = false
 
 [tool.setuptools.packages.find]
-include = ["heavyball*"]
+include = ["heavyball", "heavyball.*"]
+exclude = ["heavyball.tests*"]
+
+[tool.setuptools.package-data]
+heavyball = ["py.typed"]
