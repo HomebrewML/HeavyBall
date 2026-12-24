@@ -136,7 +136,13 @@ def direction_against_reference():
     handle.remove()
     samples = per_sample_gradients(model, tok)
     for name, param in model.named_parameters():
-        check(f"snat {name} equals the reference formula", close(param.snat, reference_snat(samples[name], 1e-4), 1e-9))
+        if name == "0.weight":
+            check("snat excludes nn.Embedding (0.weight.snat is None)", getattr(param, "snat", None) is None)
+        else:
+            check(
+                f"snat {name} equals the reference formula",
+                close(param.snat, reference_snat(samples[name], 1e-4), 1e-9),
+            )
     return model
 
 
@@ -240,7 +246,19 @@ def backends_against_references():
         handle.remove()
     model, twin = build(), build()
     handle = observe(model, truegrad=False, snat=1e-4, loss_reduction="sum")
-    opt = heavyball.SGD(model.parameters(), lr=0.1, beta=0.0, weight_decay=0.03, gradient=heavyball.SNAT_KEY)
+    # Unrouted Embedding with gradient=SNAT_KEY must raise ValueError loudly.
+    bad_opt = heavyball.SGD(model.parameters(), lr=0.1, beta=0.0, weight_decay=0.03, gradient=heavyball.SNAT_KEY)
+    t0 = tokens(60)
+    loss(model(t0), t0).backward()
+    missing_raised = False
+    try:
+        bad_opt.step()
+    except ValueError:
+        missing_raised = True
+    bad_opt.zero_grad()
+    check("SGD gradient=SNAT_KEY raises ValueError on unrouted nn.Embedding", missing_raised)
+
+    opt = heavyball.SGD(heavyball.snat_param_groups(model), lr=0.1, beta=0.0, weight_decay=0.03)
     for step in range(2):
         t = tokens(60 + step)
         loss(model(t), t).backward()
@@ -249,22 +267,23 @@ def backends_against_references():
         opt.zero_grad()
         with torch.no_grad():
             for name, q in twin.named_parameters():
-                q.copy_(q * (1 - 0.1 * 0.03) - 0.1 * reference_snat(samples[name], 1e-4))
+                direction = samples[name].sum(0) if name == "0.weight" else reference_snat(samples[name], 1e-4)
+                q.copy_(q * (1 - 0.1 * 0.03) - 0.1 * direction)
     check(
-        "SGD gradient=SNAT_KEY equals the reference snat step",
+        "SGD snat_param_groups equals the reference snat/raw step",
         all(close(p, q, 1e-9) for p, q in zip(model.parameters(), twin.parameters())),
     )
     handle.remove()
     model, twin = build(), build()
     handle = observe(model, truegrad=False, snat=1e-4, loss_reduction="sum")
-    ours = heavyball.SUDSAdamW(model.parameters(), lr=0.05, weight_decay=0.02, gradient=heavyball.SNAT_KEY)
+    ours = heavyball.SUDSAdamW(heavyball.snat_param_groups(model), lr=0.05, weight_decay=0.02)
     theirs = heavyball.SUDSAdamW(twin.parameters(), lr=0.05, weight_decay=0.02)
     for step in range(3):
         t = tokens(70 + step)
         loss(model(t), t).backward()
         samples = per_sample_gradients(twin, t)
         for name, q in twin.named_parameters():
-            q.grad = reference_snat(samples[name], 1e-4)
+            q.grad = samples[name].sum(0) if name == "0.weight" else reference_snat(samples[name], 1e-4)
         ours.step()
         theirs.step()
         ours.zero_grad()
@@ -275,7 +294,7 @@ def backends_against_references():
     if max(gaps.values()) > 1e-7:
         print("GAPS", gaps)
     check(
-        "SUDSAdamW gradient=SNAT_KEY equals SUDSAdamW fed the reference direction, whole leaves seeded from it",
+        "SUDSAdamW snat_param_groups equals SUDSAdamW fed the reference direction, whole leaves seeded from it",
         max(gaps.values()) <= 1e-7,
     )
     handle.remove()
@@ -367,12 +386,17 @@ def mesh_rows(mesh_shape):
     tok = tokens(10 + rank)
     loss(model(tok), tok).backward()
     ok = True
-    for sharded, *replicas in zip(model.parameters(), *(single.parameters() for single in singles)):
+    for (name, sharded), *replicas in zip(model.named_parameters(), *(single.parameters() for single in singles)):
         rows = slice(*heavyball.sharding.layout(sharded).rows)
-        for attr in ("sum_grad_squared", "snat"):
-            value = getattr(sharded, attr)
-            expected = sum(getattr(q, attr) for q in replicas) / world
-            ok &= value.placements == sharded.placements and close(value.to_local(), expected[rows], 1e-9)
+        tg_val = sharded.sum_grad_squared
+        tg_exp = sum(q.sum_grad_squared for q in replicas) / world
+        ok &= tg_val.placements == sharded.placements and close(tg_val.to_local(), tg_exp[rows], 1e-9)
+        if name == "0.weight":
+            ok &= getattr(sharded, "snat", None) is None
+        else:
+            sn_val = sharded.snat
+            sn_exp = sum(q.snat for q in replicas) / world
+            ok &= sn_val.placements == sharded.placements and close(sn_val.to_local(), sn_exp[rows], 1e-9)
     flag = torch.tensor([int(ok)], device=DEVICE)
     dist.all_reduce(flag, op=dist.ReduceOp.MIN)
     if rank == 0:

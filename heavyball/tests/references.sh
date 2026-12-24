@@ -27,6 +27,14 @@ fetch orthograd https://github.com/LucasPrietoAl/grokking-at-the-edge-of-numeric
 fetch schedule_free https://github.com/facebookresearch/schedule_free.git 70785b53e778d0e872c0bbb75ff4ee54ee10c291
 fetch SOAP https://github.com/nikhilvyas/SOAP.git a1e553530fde97d0e6b307d7c82ac6d38b072340
 fetch Muon https://github.com/KellerJordan/Muon.git f98f1cacc0263b04290753e32be8d498c1efc806
+fetch splus https://github.com/kvfrans/splus.git d96bd16bc6c937256e2a28e5bf2cbd8c4984da68
+fetch Sophia https://github.com/Liuhong99/Sophia.git a7e157229b71d58cf995d32854f1be15c265b350
+fetch online-kl-shampoo-release https://github.com/tilde-research/online-kl-shampoo-release.git efe2bec83fa2b4e8d858cdaa8ddc26ab2e153346
+fetch dion https://github.com/microsoft/dion.git e730c6090ed3c114841a3c0c5362d8608560a704
+fetch adana https://github.com/mlexpos/adana.git 3eef26fcce6ea19b330439728eae7c5955def16a
+fetch adan https://github.com/sail-sg/Adan.git 2c65beaf400775753b155da4082c3819fea689b9
+fetch apollo https://github.com/zhuhanqing/APOLLO.git 830f7646472497c742ffd5863e18e5156a46a5cc
+fetch mano https://github.com/xie-lab-ml/Mano-Restriking-Manifold-Optimization-for-LLM-Training.git b78b95216ff33ede4d3a2a4dfb61177fb69a95c5
 hb32=24fce4364c7c73ae32bdd8bbcd5d6578f23c9758
 if [ ! -d "$refs/hb32/heavyball32" ]; then
   git -C "$root" cat-file -e "$hb32^{commit}" 2>/dev/null || git -C "$root" fetch -q --depth 1 origin tag v3.2.0

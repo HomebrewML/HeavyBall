@@ -215,14 +215,23 @@ def splitopt_and_composable():
 def wrapper_delegation():
     net = model(21, dtype=torch.float32)
     sam_sf = heavyball.SAM(heavyball.SFAdamW(net.parameters(), lr=0.05), ball=0.1)
+    before_init = [p.detach().clone() for p in net.parameters()]
     sam_sf.init_state()
-    summary = sam_sf.summary()
-    check("SAM delegates init_state() and summary()", isinstance(summary, heavyball.ExecutionSummary))
+    init_ok = all(bool(sam_sf.optimizer.state[p]) for p in net.parameters()) and all(
+        torch.equal(p, b) for p, b in zip(net.parameters(), before_init)
+    )
+    check("SAM delegates init_state() without mutating parameters", init_ok)
     sam_sf.eval()
     x = torch.randn(4, 4, device=DEVICE, dtype=torch.float32)
+
+    def sam_closure():
+        loss = net(x).square().mean()
+        loss.backward()
+        return loss
+
     raised_sam = False
     try:
-        sam_sf.step(lambda: net(x).square().mean())
+        sam_sf.step(sam_closure)
     except RuntimeError:
         raised_sam = True
     sam_sf.train()
@@ -256,8 +265,9 @@ def main():
     heavyball32.utils.compile_mode = None
     hyper = dict(lr=0.05, betas=(0.8, 0.9), eps=1e-6, weight_decay=0.05)
     for adaptive in (True, False):
+        # Legacy unnormalized mode (normalizer=None) matches HB 3.2.0 SAMWrapper and unnormalized two-pass formula.
         ours, theirs = model(0), model(0)
-        sam = heavyball.SAM(heavyball.AdamW(ours.parameters(), **hyper), ball=0.2, adaptive=adaptive)
+        sam = heavyball.SAM(heavyball.AdamW(ours.parameters(), **hyper), ball=0.2, adaptive=adaptive, normalizer=None)
         reference = heavyball32.SAMWrapper(
             list(theirs.parameters()), heavyball32.AdamW(theirs.parameters(), **hyper), ball=0.2
         )
@@ -267,7 +277,7 @@ def main():
             same = all(
                 torch.allclose(p, q, rtol=1e-6, atol=1e-6) for p, q in zip(ours.parameters(), theirs.parameters())
             )
-            check("SAM(AdamW) adaptive equals HB 3.2.0 SAMWrapper(AdamW) over four steps", same)
+            check("SAM(AdamW, normalizer=None) adaptive equals HB 3.2.0 SAMWrapper(AdamW) over four steps", same)
         else:
             twin = model(0)
             inner = heavyball.AdamW(twin.parameters(), **hyper)
@@ -290,7 +300,40 @@ def main():
             same = all(
                 torch.allclose(p, q, rtol=1e-12, atol=1e-12) for p, q in zip(ours.parameters(), twin.parameters())
             )
-            check("SAM(AdamW) non-adaptive equals the two-pass formula", same)
+            check("SAM(AdamW, normalizer=None) non-adaptive equals the unnormalized two-pass formula", same)
+
+        # Default global-norm SAM/ASAM matches the exact two-pass global-norm formula.
+        ours_g, twin_g = model(0), model(0)
+        sam_g = heavyball.SAM(heavyball.AdamW(ours_g.parameters(), **hyper), ball=0.2, adaptive=adaptive)
+        run(ours_g, sam_g, 4)
+        inner_g = heavyball.AdamW(twin_g.parameters(), **hyper)
+        for step in range(4):
+            torch.manual_seed(100 + step)
+            x = torch.randn(8, 4, device=DEVICE, dtype=torch.float64)
+            weights = torch.linspace(0.5, 1.5, 2, device=DEVICE, dtype=torch.float64)
+            inner_g.zero_grad()
+            (twin_g(x).square() * weights).mean().backward()
+            old = [p.detach().clone() for p in twin_g.parameters()]
+            with torch.no_grad():
+                g_norm = (
+                    torch.sqrt(
+                        sum(((p.grad * p.abs()) if adaptive else p.grad).square().sum() for p in twin_g.parameters())
+                    )
+                    + 1e-12
+                )
+                for p in twin_g.parameters():
+                    step_dir = p.grad * p.square() if adaptive else p.grad
+                    p.add_(step_dir * (0.2 / g_norm))
+            inner_g.zero_grad()
+            (twin_g(x).square() * weights).mean().backward()
+            with torch.no_grad():
+                for p, o in zip(twin_g.parameters(), old):
+                    p.copy_(o)
+            inner_g.step()
+        same_g = all(
+            torch.allclose(p, q, rtol=1e-12, atol=1e-12) for p, q in zip(ours_g.parameters(), twin_g.parameters())
+        )
+        check(f"SAM(AdamW, normalizer='global') adaptive={adaptive} equals global-norm formula", same_g)
     sam = heavyball.SAM(heavyball.AdamW(model(1).parameters(), lr=0.1), ball=0.1)
     inner_state = sam.optimizer.state_dict()
     check(

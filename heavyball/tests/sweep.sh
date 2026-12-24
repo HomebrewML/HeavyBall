@@ -39,6 +39,9 @@ run_world4_token() {
     reshard_ecc:*)
       local name=${tok#reshard_ecc:}
       gate "reshard_${name}_bf16ecc" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --reshard save reshard_${name}_ecc && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --reshard load reshard_${name}_ecc";;
+    reshard_mw:*)
+      local name=${tok#reshard_mw:}
+      gate "reshard_${name}_mw" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --master-weights true --reshard save reshard_${name}_mw && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --master-weights true --reshard load reshard_${name}_mw";;
     stats_fsdp) gate stats_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_stats_and_summary --mesh 4;;
     stats_hsdp) gate stats_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_stats_and_summary --mesh 2x2;;
     observe_fsdp) gate observe_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe --mesh 4;;
@@ -50,8 +53,8 @@ run_world4_token() {
     *) echo "unknown world4 token: $tok" >&2; failed=$((failed + 1));;
   esac
 }
-ALL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT AdamC UnscaledAdamW SignLaProp OrthoLaProp LaPropOrtho HyperBallAdamW Scion Muon MuonAdamW MuonLaProp SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD PSGDLRA LATHER SUDSAdamW SFAdamW MSAMLaProp Lion SignSGD MSAM AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Shampoo)
-ALL_DIST=(PSGDLRA Muon MuonAdamW MuonLaProp Scion SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD LATHER SUDSAdamW SFAdamW MSAMLaProp MSAM HyperBallAdamW AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Shampoo)
+ALL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT AdamC UnscaledAdamW SignLaProp OrthoLaProp LaPropOrtho HyperBallAdamW Scion Muon MuonH MuonAdamW MuonLaProp SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD PSGDLRA LATHER SUDSAdamW SFAdamW MSAMLaProp Lion SignSGD MSAM AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Mano Shampoo SophiaG PSGDNS4 PSGDQuad OnlineKLShampoo SPlus Dion Dion2 Dion3 ADana DanaStarMK4 Adan SinkGD APOLLO)
+ALL_DIST=(PSGDLRA Muon MuonH MuonAdamW MuonLaProp Scion SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD LATHER SUDSAdamW SFAdamW MSAMLaProp MSAM HyperBallAdamW AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Mano Shampoo PSGDNS4 PSGDQuad OnlineKLShampoo SPlus Dion Dion2 Dion3 SinkGD APOLLO)
 case "${1:-}" in
 contracts)
   names=("${@:2}")
@@ -69,7 +72,7 @@ contracts_fast)
   done;;
 single)
   names=("${@:2}")
-  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary closure reference basis psgd sam upstream training_tiny training_transformer_a training_transformer_b)
+  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam upstream training_tiny training_transformer_a training_transformer_b)
   for name in "${names[@]}"; do
     case "$name" in
       full_step) gate full_step python3 -m heavyball.tests.test_full_step;;
@@ -81,10 +84,13 @@ single)
       observe) gate observe python3 -m heavyball.tests.test_observe;;
       observe_lifecycle) gate observe_lifecycle python3 -m heavyball.tests.test_observe_lifecycle;;
       stats_and_summary) gate stats_and_summary python3 -m heavyball.tests.test_stats_and_summary;;
+      precision_and_hooks) gate precision_and_hooks python3 -m heavyball.tests.test_precision_and_hooks;;
       closure) gate closure python3 -m heavyball.tests.test_closure;;
       reference) gate reference python3 -m heavyball.tests.test_reference;;
       basis) gate basis python3 -m heavyball.tests.test_basis;;
       psgd) gate psgd python3 -m heavyball.tests.test_psgd;;
+      modern_sota) gate modern_sota python3 -m heavyball.tests.test_modern_sota;;
+      constraints) gate constraints python3 -m heavyball.tests.test_constraints;;
       sam) gate sam python3 -m heavyball.tests.test_sam;;
       upstream) gate upstream python3 -m heavyball.tests.test_upstream;;
       training) gate training python3 -m heavyball.tests.test_training;;
@@ -113,6 +119,7 @@ world4)
   done
   for name in SOAP SFAdamW; do
     run_world4_token "reshard_ecc:$name"
+    run_world4_token "reshard_mw:$name"
   done
   for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp; do
     run_world4_token "$tok"

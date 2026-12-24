@@ -94,19 +94,34 @@ def cancellation():
 
 
 def repeated():
+    # TrueGrad accumulates additively across repeated backwards; SNAT rejects un-cleared accumulation loudly.
     model = linear()
     x, weights = inputs()
-    expected = directions(model, x, weights)
-    observer, optimizer = setup(model)
+    observer = heavyball.observe(model, truegrad=True, snat=None, loss_reduction="sum")
     loss = (model(x) * weights).sum()
     loss.backward(retain_graph=True)
     statistic = model.weight.sum_grad_squared.clone()
     loss.backward()
     close(model.weight.sum_grad_squared, 2 * statistic, len(x))
-    close(model.weight.snat, 2 * expected["weight"], len(x))
-    (model(x) * weights).sum().backward()
-    step(model, optimizer, {name: 3 * value for name, value in expected.items()}, len(x))
     observer.remove()
+
+    model2 = linear()
+    expected = directions(model2, x, weights)
+    observer2, optimizer2 = setup(model2)
+    loss2 = (model2(x) * weights).sum()
+    loss2.backward(retain_graph=True)
+    prev_snat = model2.weight.snat.clone()
+    raised = False
+    try:
+        loss2.backward()
+    except RuntimeError:
+        raised = True
+    assert raised, "SNAT must reject a second backward without zero_grad()"
+    assert torch.equal(model2.weight.snat, prev_snat)
+    optimizer2.zero_grad()
+    (model2(x) * weights).sum().backward()
+    step(model2, optimizer2, expected, len(x))
+    observer2.remove()
 
 
 def unused_forward():
@@ -124,13 +139,32 @@ def unused_forward():
 def separate_backwards():
     model = linear()
     x, weights = inputs()
-    first, second = directions(model, x, weights), directions(model, 2 * x, weights)
-    observer, optimizer = setup(model)
+    # TrueGrad accumulates across separate forwards/backwards.
+    observer_tg = heavyball.observe(model, truegrad=True, snat=None, loss_reduction="sum")
     a, b = model(x), model(2 * x)
     (a * weights).sum().backward()
-    close(model.weight.snat, first["weight"], len(x))
+    first_tg = model.weight.sum_grad_squared.clone()
     (b * weights).sum().backward()
-    step(model, optimizer, {name: first[name] + second[name] for name in first}, len(x))
+    close(model.weight.sum_grad_squared, first_tg * 5, len(x))
+    observer_tg.remove()
+
+    # SNAT rejects a second backward without zero_grad(), and succeeds cleanly after zero_grad().
+    model2 = linear()
+    first, second = directions(model2, x, weights), directions(model2, 2 * x, weights)
+    observer, optimizer = setup(model2)
+    a2, b2 = model2(x), model2(2 * x)
+    (a2 * weights).sum().backward()
+    close(model2.weight.snat, first["weight"], len(x))
+    raised = False
+    try:
+        (b2 * weights).sum().backward()
+    except RuntimeError:
+        raised = True
+    assert raised, "SNAT must reject separate backward without zero_grad()"
+    assert torch.allclose(model2.weight.snat, first["weight"])
+    optimizer.zero_grad()
+    (model2(2 * x) * weights).sum().backward()
+    step(model2, optimizer, second, len(x))
     observer.remove()
 
 
@@ -162,30 +196,63 @@ def tied():
     from truegrad.functional import einsum, gather
     from truegrad.optim import TGAdamW
 
+    # 1. Tied Linear + Linear shares one cross-Gram across both uses.
+    class TiedLinear(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = nn.Linear(3, 3, bias=False, device="cuda", dtype=torch.float64)
+            self.second = nn.Linear(3, 3, bias=False, device="cuda", dtype=torch.float64)
+            self.second.weight = self.first.weight
+            with torch.no_grad():
+                self.first.weight.copy_(
+                    self.first.weight.new_tensor([[0.5, -0.25, 0.1], [0.25, 0.5, -0.2], [-0.5, 0.75, 0.3]])
+                )
+
+        def forward(self, x):
+            return self.second(self.first(x).tanh())
+
+    tlin = TiedLinear()
+    x = torch.tensor(
+        [[1.0, -0.5, 0.25], [0.5, 0.25, -1.0], [-0.25, 1.0, 0.5], [0.75, -0.25, 0.5]],
+        device="cuda",
+        dtype=torch.float64,
+    )
+    w_lin = torch.tensor(
+        [[1.0, 0.5, -0.5], [-0.25, 1.0, 0.5], [0.5, -1.0, 0.25], [0.25, 0.5, 1.0]], device="cuda", dtype=torch.float64
+    )
+    expected_lin = directions(tlin, x, w_lin)["first.weight"]
+    obs_lin, opt_lin = setup(tlin)
+    (tlin(x) * w_lin).sum().backward()
+    step(tlin, opt_lin, {"first.weight": expected_lin}, len(x))
+    obs_lin.remove()
+
+    # 2. Tied Embedding + Linear: TrueGrad captures both uses; SNAT captures the Linear output head use only.
     model = Tied()
     tokens = torch.tensor([0, 1, 2, 0], device="cuda")
     weights = model.embedding.weight.new_tensor([[1, 0.5, -0.5], [-0.25, 1, 0.5], [0.5, -1, 0.25], [0.25, 0.5, 1]])
-    expected = directions(model, tokens, weights)["embedding.weight"]
     control_param = nn.Parameter(model.embedding.weight.detach().clone())
     embedded = gather(tokens[:, None].expand(-1, 2), control_param).tanh()
     (einsum("bi,oi->bo", embedded, control_param) * weights).sum().backward()
+    # Linear-only SNAT reference for the output head using detached embedded activations.
+    h_detached = model.embedding(tokens).tanh().detach()
+    linear_samples = weights[:, :, None] * h_detached[:, None, :]
+    expected_linear_snat = reference_snat(linear_samples, DAMPING)
     observer = heavyball.observe(model, snat=DAMPING, loss_reduction="sum")
     optimizer = heavyball.AdamW(
-        model.parameters(),
+        heavyball.snat_param_groups(model),
         lr=LR,
         betas=(0.5, 0.5),
         eps=1e-8,
         weight_decay=0,
-        gradient=heavyball.SNAT_KEY,
         second_moment=heavyball.TRUEGRAD,
     )
     control = TGAdamW([control_param], lr=LR, betas=(0.5, 0.5, 0.5), eps=1e-8, weight_decay=0, graft=True)
     (model(tokens) * weights).sum().backward()
     param = model.embedding.weight
     assert param.grad.is_cuda
-    close(param.snat, expected, len(tokens))
+    close(param.snat, expected_linear_snat, len(tokens))
     close(param.sum_grad_squared, control_param.sum_grad_squared, len(tokens))
-    control_param.grad.copy_(expected)
+    control_param.grad.copy_(expected_linear_snat)
     before = param.detach().clone()
     optimizer.step()
     control.step()
@@ -232,12 +299,12 @@ def remove_before_backward():
 
 
 def failed_accumulation():
+    # TrueGrad preserves previous stat on a failing backward and accumulates cleanly on retry.
     model = linear()
     x, weights = inputs()
-    expected = directions(model, x, weights)
-    observer, optimizer = setup(model)
+    observer = heavyball.observe(model, truegrad=True, snat=None, loss_reduction="sum")
     (model(x) * weights).sum().backward()
-    previous = {name: getattr(model.weight, name).clone() for name in ("snat", "sum_grad_squared")}
+    previous = model.weight.sum_grad_squared.clone()
     out = model(x)
 
     def fail(gradient):
@@ -250,10 +317,9 @@ def failed_accumulation():
         assert str(error) == "deliberate accumulation failure"
     else:
         raise AssertionError("backward did not execute the failing hook")
-    for name, value in previous.items():
-        assert torch.equal(getattr(model.weight, name), value)
+    assert torch.equal(model.weight.sum_grad_squared, previous)
     (model(x) * weights).sum().backward()
-    step(model, optimizer, {name: 2 * value for name, value in expected.items()}, len(x))
+    close(model.weight.sum_grad_squared, 2 * previous, len(x))
     observer.remove()
 
 

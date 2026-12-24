@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import math
 import os
 import sys
 import time
@@ -80,7 +81,18 @@ def same_state(left, right):
         assert left == right
 
 
-def backend(adaptive, gradient, truegrad):
+def _expected_perturb(original, first, ball, adaptive, normalizer, eps=1e-12):
+    raw_dir = first * (original.square() if adaptive else 1)
+    if normalizer is None:
+        return original + ball * raw_dir
+    norm_vec = first * original.abs() if adaptive else first
+    denom = torch.linalg.vector_norm(norm_vec)
+    if normalizer == "rms":
+        denom = denom / math.sqrt(original.numel())
+    return original + raw_dir * (ball / (denom + eps))
+
+
+def backend(adaptive, gradient, truegrad, normalizer="global"):
     from truegrad.functional import einsum
     from truegrad.optim import TGAdamW
 
@@ -89,7 +101,7 @@ def backend(adaptive, gradient, truegrad):
     control = nn.Parameter(original.clone())
     (control @ x.T).square().sum().mul(0.5).backward()
     first = average(control.grad.clone())
-    perturbed = original + BALL * first * (original.square() if adaptive else 1)
+    perturbed = _expected_perturb(original, first, BALL, adaptive, normalizer)
     control = nn.Parameter(perturbed.clone())
     # The TrueGrad package supplies the second-pass statistic independently of observe().
     einsum("bi,oi->bo", x, control).square().sum().mul(0.5).backward()
@@ -111,7 +123,7 @@ def backend(adaptive, gradient, truegrad):
     control.sum_grad_squared = statistic
     reference.step()
     observer = heavyball.observe(net, snat=DAMPING, distributed="local", loss_reduction="sum")
-    sam = heavyball.SAM(inner, ball=BALL, adaptive=adaptive)
+    sam = heavyball.SAM(inner, ball=BALL, adaptive=adaptive, normalizer=normalizer)
     calls, captures = [], []
 
     def closure():
@@ -190,9 +202,14 @@ def phases():
         sam.zero_grad()
         sam.param_groups[0]["ball"] = BALL * (iteration + 1)
         original = [p.detach().clone() for p in params]
+        grads = [2 * old for old in original]
+        norm_vecs = [
+            g * old.abs() if group["adaptive"] else g for old, g, group in zip(original, grads, sam.param_groups)
+        ]
+        g_norm = math.sqrt(sum(v.square().sum().item() for v in norm_vecs)) + 1e-12
         target = [
-            old - LR * 2 * (old + group["ball"] * 2 * old ** (3 if group["adaptive"] else 1))
-            for old, group in zip(original, sam.param_groups)
+            old - LR * 2 * (old + (group["ball"] / g_norm) * g * (old.square() if group["adaptive"] else 1))
+            for old, g, group in zip(original, grads, sam.param_groups)
         ]
         captures = []
 
@@ -211,6 +228,72 @@ def phases():
             require(not torch.equal(actual, old), "live phase update")
 
 
+def normalizers_and_sync():
+    # Invalid normalizer raises ValueError.
+    p_bad = nn.Parameter(torch.ones(2, device="cuda", dtype=torch.float64))
+    try:
+        heavyball.SAM(heavyball.SGD([p_bad], lr=LR, beta=0.0), ball=BALL, normalizer="bogus")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid SAM normalizer did not raise ValueError")
+
+    # Multi-leaf model: global vs leaf vs rms vs None vs custom callable + mid-run inner.add_param_group sync.
+    def make_two_layer():
+        net = nn.Sequential(
+            nn.Linear(3, 8, bias=False, device="cuda", dtype=torch.float64),
+            nn.Linear(8, 4, bias=False, device="cuda", dtype=torch.float64),
+        )
+        with torch.no_grad():
+            net[0].weight.copy_((torch.arange(24, device="cuda", dtype=torch.float64).reshape(8, 3) - 9) / 32)
+            net[1].weight.copy_((torch.arange(32, device="cuda", dtype=torch.float64).reshape(4, 8) - 11) / 32)
+        if MESH is not None:
+            for layer in net:
+                fully_shard(layer, mesh=MESH)
+        return net
+
+    x = inputs()
+
+    def custom_sign(entries, eps):
+        return [g.sign() for _, g, _, _ in entries]
+
+    for norm_spec in ("global", "leaf", "rms", None, custom_sign):
+        net = make_two_layer()
+        originals = [full(p).detach().clone() for p in net.parameters()]
+        controls = [nn.Parameter(o.clone()) for o in originals]
+        ((x @ controls[0].T) @ controls[1].T).square().sum().mul(0.5).backward()
+        firsts = [average(c.grad.clone()) for c in controls]
+        if norm_spec == "global":
+            g_norm = torch.sqrt(sum((g * o.abs()).square().sum() for o, g in zip(originals, firsts))) + 1e-12
+            pert = [o + (BALL / g_norm) * g * o.square() for o, g in zip(originals, firsts)]
+        elif norm_spec == "leaf":
+            pert = [_expected_perturb(o, g, BALL, True, "leaf") for o, g in zip(originals, firsts)]
+        elif norm_spec == "rms":
+            pert = [_expected_perturb(o, g, BALL, True, "rms") for o, g in zip(originals, firsts)]
+        elif norm_spec is None:
+            pert = [o + BALL * g * o.square() for o, g in zip(originals, firsts)]
+        else:
+            pert = [o + BALL * g.sign() for o, g in zip(originals, firsts)]
+        c_pert = [nn.Parameter(p.clone()) for p in pert]
+        ((x @ c_pert[0].T) @ c_pert[1].T).square().sum().mul(0.5).backward()
+        seconds = [average(c.grad.clone()) for c in c_pert]
+        expected = [o - LR * g2 for o, g2 in zip(originals, seconds)]
+
+        # Start with only layer 0, then add layer 1 via inner.add_param_group to verify SAM._sync_groups().
+        inner = heavyball.SGD([{"params": [net[0].weight], "lr": LR}], beta=0.0, weight_decay=0.0)
+        sam = heavyball.SAM(inner, ball=BALL, adaptive=True, normalizer=norm_spec)
+        inner.add_param_group({"params": [net[1].weight], "lr": LR})
+
+        def closure(net=net):
+            loss = net(x).square().sum() / 2
+            loss.backward()
+            return loss
+
+        sam.step(closure)
+        for actual, exp in zip(net.parameters(), expected):
+            close(actual, exp)
+
+
 def main():
     global MESH
     parser = argparse.ArgumentParser()
@@ -223,6 +306,7 @@ def main():
         shape = tuple(map(int, args.mesh.split("x")))
         MESH = init_device_mesh("cuda", shape, mesh_dim_names=("shard",) if len(shape) == 1 else ("replicate", "shard"))
     cases = [("phases", phases)] if MESH is None else []
+    cases.append(("normalizers_and_sync", normalizers_and_sync))
     cases += [
         (f"failure warm={w} after_backward={b}", lambda w=w, b=b: failure(w, b))
         for w in (False, True)
@@ -236,6 +320,10 @@ def main():
         for a in (False, True)
         for g in (None, heavyball.SNAT_KEY)
         for t in (False, True)
+    ]
+    cases += [
+        (f"backend normalizer={norm}", lambda norm=norm: backend(True, None, False, normalizer=norm))
+        for norm in ("leaf", "rms", None)
     ]
     results = []
     for name, case in cases:

@@ -67,44 +67,49 @@ def main():
     optimizer.zero_grad()
     for step in range(2):
         before = {name: param.full_tensor().detach().clone() for name, param in model.named_parameters()}
-        expected_direction = {name: torch.zeros_like(param) for name, param in reference.named_parameters()}
-        expected_statistic = {name: torch.zeros_like(param) for name, param in reference.named_parameters()}
-        for microbatch in range(2):
-            torch.manual_seed(100 + 10 * rank + 2 * step + microbatch)
-            x = torch.randn((3, 3), device="cuda", dtype=torch.float64)
-            weights = torch.randn((3, 4), device="cuda", dtype=torch.float64)
-            for name, gradients in samples(reference, x, weights).items():
-                direction = reference_snat(gradients, DAMPING)
-                statistic = gradients.square().sum(0)
-                for value in (direction, statistic):
-                    dist.all_reduce(value, op=dist.ReduceOp.AVG)
-                expected_direction[name].add_(direction)
-                expected_statistic[name].add_(statistic)
+        torch.manual_seed(100 + 10 * rank + step)
+        x = torch.randn((3, 3), device="cuda", dtype=torch.float64)
+        weights = torch.randn((3, 4), device="cuda", dtype=torch.float64)
+        expected_direction = {}
+        expected_statistic = {}
+        for name, gradients in samples(reference, x, weights).items():
+            direction = reference_snat(gradients, DAMPING)
+            statistic = gradients.square().sum(0)
+            for value in (direction, statistic):
+                dist.all_reduce(value, op=dist.ReduceOp.AVG)
+            expected_direction[name] = direction
+            expected_statistic[name] = statistic
+        (model(x) * weights).sum().backward()
+        prev_snat = {name: param.snat.to_local().clone() for name, param in model.named_parameters()}
+        # A second SNAT backward without zero_grad() must fail loudly on every rank and preserve previous .snat.
+        accum_rejected = False
+        try:
             (model(x) * weights).sum().backward()
-            if microbatch == 1:
-                captured = counters["stats"]["unique_graphs"]
-                optimizer.step()
-                captured = counters["stats"]["unique_graphs"] - captured
-            for param in model.parameters():
-                assert param.grad.to_local().is_cuda
-            check(
-                f"step {step} microbatch {microbatch}: SNAT equals averaged per-rank oracle",
-                all(
-                    [
-                        matches(param.snat.full_tensor(), expected_direction[name], len(x))
-                        for name, param in model.named_parameters()
-                    ]
-                ),
-            )
-            check(
-                f"step {step} microbatch {microbatch}: TrueGrad equals averaged per-rank oracle",
-                all(
-                    [
-                        matches(param.sum_grad_squared.full_tensor(), expected_statistic[name], len(x))
-                        for name, param in model.named_parameters()
-                    ]
-                ),
-            )
+        except RuntimeError:
+            accum_rejected = True
+        snat_preserved = all(
+            torch.equal(param.snat.to_local(), prev_snat[name]) for name, param in model.named_parameters()
+        )
+        check(f"step {step}: SNAT rejects second backward without zero_grad()", accum_rejected and snat_preserved)
+        captured = counters["stats"]["unique_graphs"]
+        optimizer.step()
+        captured = counters["stats"]["unique_graphs"] - captured
+        for param in model.parameters():
+            assert param.grad.to_local().is_cuda
+        check(
+            f"step {step}: SNAT equals averaged per-rank oracle",
+            all(
+                matches(param.snat.full_tensor(), expected_direction[name], len(x))
+                for name, param in model.named_parameters()
+            ),
+        )
+        check(
+            f"step {step}: TrueGrad equals averaged per-rank oracle",
+            all(
+                matches(param.sum_grad_squared.full_tensor(), expected_statistic[name], len(x))
+                for name, param in model.named_parameters()
+            ),
+        )
         check(f"step {step}: one compiled update, allowing graph reuse", captured == 1 if step == 0 else captured <= 1)
         with torch.no_grad():
             for name, param in reference.named_parameters():
@@ -120,6 +125,28 @@ def main():
         )
         optimizer.zero_grad()
     observer.remove()
+
+    # TrueGrad-only observer accumulates cleanly across 2 microbatches without zero_grad().
+    tg_obs = heavyball.observe(model, truegrad=True, snat=None, distributed="local", loss_reduction="sum")
+    expected_tg = {name: torch.zeros_like(param) for name, param in reference.named_parameters()}
+    for microbatch in range(2):
+        torch.manual_seed(300 + 10 * rank + microbatch)
+        x = torch.randn((3, 3), device="cuda", dtype=torch.float64)
+        weights = torch.randn((3, 4), device="cuda", dtype=torch.float64)
+        for name, gradients in samples(reference, x, weights).items():
+            stat = gradients.square().sum(0)
+            dist.all_reduce(stat, op=dist.ReduceOp.AVG)
+            expected_tg[name].add_(stat)
+        (model(x) * weights).sum().backward()
+    check(
+        "TrueGrad accumulates cleanly across 2 microbatches",
+        all(
+            matches(param.sum_grad_squared.full_tensor(), expected_tg[name], len(x))
+            for name, param in model.named_parameters()
+        ),
+    )
+    tg_obs.remove()
+    optimizer.zero_grad()
     dist.barrier()
     if rank == 0:
         print(

@@ -31,6 +31,11 @@ RESULTS = []
 HYPER = dict(lr=0.05, betas=(0.8, 0.9), eps=1e-6, weight_decay=0.1)
 OPTIMIZER = sys.argv[sys.argv.index("--optimizer") + 1] if "--optimizer" in sys.argv else "MuonAdamW"
 STORAGE = sys.argv[sys.argv.index("--storage") + 1] if "--storage" in sys.argv else "float32"
+MASTER_WEIGHTS = sys.argv[sys.argv.index("--master-weights") + 1] if "--master-weights" in sys.argv else False
+if MASTER_WEIGHTS == "true":
+    MASTER_WEIGHTS = True
+elif MASTER_WEIGHTS == "false":
+    MASTER_WEIGHTS = False
 
 
 def check(name, ok):
@@ -104,6 +109,8 @@ def build(mesh_shape, dtype=torch.float64):
     ):
         hyper["betas"] = (0.8, 0.9, 0.99)
     hyper["storage_dtype"] = STORAGE
+    if MASTER_WEIGHTS:
+        hyper["master_weights"] = MASTER_WEIGHTS
     return model, single, cls, hyper
 
 
@@ -175,6 +182,22 @@ def setting(name, mesh_shape):
         if opt.state[p][k].ndim == p.ndim
     )
     check(f"{name} elementwise state carries the parameter placements", shard_state)
+    if isinstance(opt, heavyball.elementwise.Modal):
+        before_eval = {key: full(p).detach().clone() for key, p in model.named_parameters()}
+        opt.eval()
+        if ref is not None:
+            alone(ref.eval)
+        eval_changed = any(not torch.equal(full(p), before_eval[key]) for key, p in model.named_parameters())
+        bad_eval = report(f"{name} eval()", model, single)
+        opt.train()
+        if ref is not None:
+            alone(ref.train)
+        bad_train = report(f"{name} train() restore", model, single)
+        restore_gap = max((full(p) - before_eval[key]).abs().max().item() for key, p in model.named_parameters())
+        check(
+            f"{name} Modal eval()/train() matches one process and restores",
+            eval_changed and not bad_eval and not bad_train and restore_gap <= 1e-12,
+        )
     path = f"/tmp/heavyball_{OPTIMIZER}_{STORAGE}_dcp_{name}_{os.environ['MASTER_PORT']}"
     if dist.get_rank() == 0:
         shutil.rmtree(path, ignore_errors=True)
@@ -207,10 +230,10 @@ def setting(name, mesh_shape):
 def reshard(stage, path):
     world = dist.get_world_size()
     rank = dist.get_rank()
-    dtype = torch.float32 if STORAGE == "bfloat16+8" else torch.float64
-    tol = 2e-3 if STORAGE == "bfloat16+8" else 1e-9
+    dtype = torch.bfloat16 if MASTER_WEIGHTS else (torch.float32 if STORAGE == "bfloat16+8" else torch.float64)
+    tol = 2e-2 if MASTER_WEIGHTS else (2e-3 if STORAGE == "bfloat16+8" else 1e-9)
     model, single, cls, hyper = build((world,), dtype=dtype)
-    if STORAGE == "bfloat16+8" and "precondition_frequency" in inspect.signature(cls).parameters:
+    if (STORAGE == "bfloat16+8" or MASTER_WEIGHTS) and "precondition_frequency" in inspect.signature(cls).parameters:
         # Avoid pure-fp32 5-D null-space eigh discontinuity on rank-3 e=(3,4,2) while still seeding
         # and resharding all state tensors (left, right, qleft, qright, exp_avg, rms, and .ecc).
         hyper["precondition_frequency"] = 100
@@ -260,35 +283,54 @@ def reshard(stage, path):
         for k in opt.state[p]
         if opt.state[p][k].ndim == p.ndim
     )
+    from heavyball.optimizer import _whole_split, chain_storage_keys
+
     owner_only_ok = True
     for g in opt.param_groups:
         for p in g["params"]:
-            if any(fn.whole for fn in opt.chains[opt.route(p, g)]):
-                non_step = [k for k in opt.state[p] if k != "step"]
+            chain = opt.chains[opt.route(p, g)]
+            split = _whole_split(chain)
+            if split > 0:
+                key_maps = chain_storage_keys(chain, g, p)
+                whole_keys = {sk for km in key_maps[:split] for _, sk in km}
+                tail_keys = {sk for km in key_maps[split:] for _, sk in km}
+                present_whole = [k for k in opt.state[p] if k in whole_keys or k.removesuffix(".ecc") in whole_keys]
+                present_tail = [k for k in opt.state[p] if k in tail_keys or k.removesuffix(".ecc") in tail_keys]
                 if opt._owners[id(p)] == rank:
-                    owner_only_ok = owner_only_ok and bool(non_step)
+                    owner_only_ok = owner_only_ok and bool(present_whole)
                 else:
-                    owner_only_ok = owner_only_ok and not non_step
+                    owner_only_ok = owner_only_ok and not present_whole
+                owner_only_ok = owner_only_ok and all(
+                    isinstance(opt.state[p][k], DTensor) == isinstance(p, DTensor)
+                    for k in present_tail
+                    if opt.state[p][k].ndim == p.ndim
+                )
     check(f"loaded at world {world} ({STORAGE}): restored step==4", steps_ok)
     check(f"loaded at world {world} ({STORAGE}): elementwise state has world-{world} DTensor placements", elem_dt_ok)
     check(f"loaded at world {world} ({STORAGE}): whole-leaf state resident only on owner rank", owner_only_ok)
-    if STORAGE == "bfloat16+8":
+    if STORAGE == "bfloat16+8" or MASTER_WEIGHTS:
         has_ecc = torch.tensor(
             [int(any(k.endswith(".ecc") for g in opt.param_groups for p in g["params"] for k in opt.state[p]))],
             device="cuda",
         )
         dist.all_reduce(has_ecc, op=dist.ReduceOp.MAX)
-        ecc_ok = all(
-            (v.dtype is torch.int8)
-            if k.endswith(".ecc")
-            else (k + ".ecc" in opt.state[p] and opt.state[p][k + ".ecc"].dtype is torch.int8)
-            for g in opt.param_groups
-            for p in g["params"]
-            for k, v in opt.state[p].items()
-            if k.endswith(".ecc") or v.dtype is torch.bfloat16
-        )
+        expected_mw_dt = torch.int16 if MASTER_WEIGHTS in (True, "bfloat16+16") else torch.int8
+        ecc_ok = True
+        for g in opt.param_groups:
+            for p in g["params"]:
+                if MASTER_WEIGHTS:
+                    ecc_ok &= "param.ecc" in opt.state[p] and opt.state[p]["param.ecc"].dtype is expected_mw_dt
+                    ecc_ok &= isinstance(opt.state[p]["param.ecc"], DTensor) == isinstance(p, DTensor)
+                if STORAGE == "bfloat16+8":
+                    for k, v in opt.state[p].items():
+                        if k == "param.ecc":
+                            continue
+                        if k.endswith(".ecc"):
+                            ecc_ok &= v.dtype is torch.int8
+                        elif v.dtype is torch.bfloat16:
+                            ecc_ok &= k + ".ecc" in opt.state[p] and opt.state[p][k + ".ecc"].dtype is torch.int8
         check(
-            f"loaded at world {world} ({STORAGE}): bfloat16+8 .ecc tensors restored",
+            f"loaded at world {world} ({STORAGE}, mw={MASTER_WEIGHTS}): .ecc tensors restored",
             bool(has_ecc.item()) and ecc_ok,
         )
     model(batch(200, dtype=dtype)).backward()

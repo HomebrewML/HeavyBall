@@ -18,8 +18,17 @@ import heavyball
 from heavyball import MODE
 from heavyball.tests.oracles import (
     AdaMuonReference,
+    ADanaReference,
+    AdanReference,
+    APOLLOReference,
+    APOLLOVectorReference,
     AuroraReference,
     ConvexEmaReference,
+    DanaStarMK4Reference,
+    Dion2Reference,
+    Dion3Reference,
+    DionReference,
+    DionVectorReference,
     HB3AdamCReference,
     HB3AdamReference,
     HB3AdEMAMixReference,
@@ -46,14 +55,23 @@ from heavyball.tests.oracles import (
     HB3SUDSReference,
     HB3UnscaledAdamReference,
     LionReference,
+    ManoReference,
     MSAMReference,
+    MuonHReference,
     NorMuonReference,
     ObliqueReference,
+    OnlineKLShampooReference,
     PolarGradReference,
+    PSGDNS4Reference,
+    PSGDQuadReference,
     ShampooReference,
     ShampooVectorReference,
     SignSGDReference,
+    SinkGDReference,
+    SinkGDVectorReference,
+    SophiaGReference,
     SpelReference,
+    SPlusReference,
     matrix_reference,
     muon_reference,
     soap_reference,
@@ -171,6 +189,66 @@ POLAR_HYPERS = {
     name: {key: value for key, value in hyper.items() if key != "eps"} for name, hyper in BETAS_HYPERS.items()
 }
 SHAMPOO_HYPERS = {name: {**hyper, "precondition_frequency": 2} for name, hyper in BETAS_HYPERS.items()}
+SOPHIA_HYPERS = {
+    name: {
+        **hyper,
+        "rho": 0.04,
+        "bs": 4.0,
+        "hessian_update_every": 2,
+    }
+    for name, hyper in BETAS_HYPERS.items()
+}
+PSGDNS4_HYPERS = {
+    name: {
+        "lr": hyper["lr"],
+        "weight_decay": hyper["weight_decay"],
+        "beta": hyper["betas"][0] if "betas" in hyper else 0.9,
+        "update_clipping": None,
+        "max_skew": float("inf"),
+        "precond_lr": 0.2,
+        "precond_lr_min": 0.2,
+        "precond_lr_decay": 1.0,
+    }
+    for name, hyper in BETAS_HYPERS.items()
+}
+SPLUS_HYPERS = {
+    name: {**hyper, "ema_rate": 0.9, "inverse_every": 2, "nonstandard_constant": 1.0}
+    for name, hyper in BETAS_HYPERS.items()
+}
+DION_HYPERS = {name: {**hyper, "mu": 0.9, "rank_fraction": 0.25} for name, hyper in BETAS_HYPERS.items()}
+DION2_HYPERS = {name: {**hyper, "fraction": 0.5, "ef_decay": 0.9} for name, hyper in BETAS_HYPERS.items()}
+DION3_HYPERS = {name: {**hyper, "fraction": 0.5, "mu": 0.9, "muon_beta2": 0.9} for name, hyper in BETAS_HYPERS.items()}
+ADANA_HYPERS = {
+    name: {
+        "lr": hyper["lr"],
+        "weight_decay": hyper["weight_decay"],
+        "delta": 2.0**30 if name == "narrowing" else 8.0,
+        "kappa": 0.85,
+        "eps": hyper.get("eps", 1e-8),
+        "clipsnr": 2.0,
+        "wd_decaying": True,
+        "wd_ts": 5.0,
+    }
+    for name, hyper in BETAS_HYPERS.items()
+}
+ADAN_HYPERS = {
+    name: {
+        **hyper,
+        "betas": (
+            (1.0 - 2.0**-30, 0.8, 0.9)
+            if name == "narrowing"
+            else (hyper["betas"][0], min(hyper["betas"][1], 0.9), 0.95)
+            if "betas" in hyper
+            else (0.98, 0.92, 0.99)
+        ),
+    }
+    for name, hyper in BETAS_HYPERS.items()
+}
+SINKGD_HYPERS = {name: {**hyper, "num_steps": 5} for name, hyper in BETAS_HYPERS.items()}
+APOLLO_HYPERS = {
+    name: {**hyper, "rank": 2, "update_proj_gap": 2, "scale": 1.0, "scale_type": "channel"}
+    for name, hyper in BETAS_HYPERS.items()
+}
 
 ORACLE_SPECS = {
     "AdamW": OptimizerSpec(heavyball.AdamW, HB3AdamReference, ADAM_STATE, "exp_avg", "betas", BETAS_HYPERS),
@@ -372,10 +450,9 @@ ORACLE_SPECS = {
         LRA_HYPERS,
         has_eps=False,
         core_dtypes=SOAP_DTYPES,
-        settings=lambda opt, param: {
-            "param_count": sum(p.numel() for p in opt.param_groups[opt.group_of(param)]["params"]),
-            "rank": opt.rank_of(opt.param_groups[opt.group_of(param)]),
-        },
+        settings=lambda opt, param: (
+            lambda g: {"param_count": sum(p.numel() for p in g["params"]), "rank": opt.rank_of(g)}
+        )(next(g for g in opt.param_groups if any(p is param for p in g["params"]))),
     ),
     "LATHER": OptimizerSpec(
         heavyball.LATHER,
@@ -469,6 +546,27 @@ ORACLE_SPECS = {
         tolerance=SLOPE_AT_ZERO**3 * 64 * torch.finfo(torch.float64).eps,
         regimes="full_rank",
     ),
+    "MuonH": OptimizerSpec(
+        heavyball.MuonH,
+        matrix_reference(MuonHReference, HB3EmaReference),
+        {"exp_avg": "exp_avg"},
+        "exp_avg",
+        "betas",
+        BETAS_HYPERS,
+        has_eps=False,
+        core_dtypes=SOAP_DTYPES,
+        regimes="tall",
+    ),
+    "Mano": OptimizerSpec(
+        heavyball.Mano,
+        matrix_reference(ManoReference, HB3AdamReference),
+        matrix_state({"momentum": "momentum"}, ADAM_STATE),
+        "exp_avg",
+        "betas",
+        BETAS_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+        regimes="tall",
+    ),
     "Shampoo": OptimizerSpec(
         heavyball.Shampoo,
         matrix_reference(ShampooReference, ShampooVectorReference),
@@ -478,6 +576,131 @@ ORACLE_SPECS = {
         SHAMPOO_HYPERS,
         core_dtypes=SOAP_DTYPES,
         regimes="shampoo",
+    ),
+    "SophiaG": OptimizerSpec(
+        heavyball.SophiaG,
+        SophiaGReference,
+        {"exp_avg": "exp_avg", "hessian": "hessian"},
+        "exp_avg",
+        "betas",
+        SOPHIA_HYPERS,
+    ),
+    "PSGDNS4": OptimizerSpec(
+        heavyball.PSGDNS4,
+        PSGDNS4Reference,
+        {},
+        "exp_avg",
+        "beta",
+        PSGDNS4_HYPERS,
+        has_eps=False,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "PSGDQuad": OptimizerSpec(
+        heavyball.PSGDQuad,
+        PSGDQuadReference,
+        {},
+        "exp_avg",
+        "beta",
+        PSGDNS4_HYPERS,
+        has_eps=False,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "OnlineKLShampoo": OptimizerSpec(
+        heavyball.OnlineKLShampoo,
+        OnlineKLShampooReference,
+        {"exp_avg": "exp_avg"},
+        "exp_avg",
+        "betas",
+        BETAS_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+        tolerance=1e-9,
+        settings=lambda opt, param: {
+            "max_lr": next(g["max_lr"] for g in opt.param_groups if any(q is param for q in g["params"]))
+        },
+    ),
+    "SPlus": OptimizerSpec(
+        heavyball.SPlus,
+        SPlusReference,
+        {"exp_avg": "exp_avg", "ema": "ema"},
+        "exp_avg",
+        "betas",
+        SPLUS_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "Dion": OptimizerSpec(
+        heavyball.Dion,
+        matrix_reference(DionReference, DionVectorReference),
+        matrix_state({"exp_avg": "exp_avg"}, ADAM_STATE),
+        "exp_avg",
+        "betas",
+        DION_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "Dion2": OptimizerSpec(
+        heavyball.Dion2,
+        matrix_reference(Dion2Reference, DionVectorReference),
+        matrix_state({"exp_avg": "exp_avg"}, ADAM_STATE),
+        "exp_avg",
+        "betas",
+        DION2_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "Dion3": OptimizerSpec(
+        heavyball.Dion3,
+        matrix_reference(Dion3Reference, DionVectorReference),
+        matrix_state({"exp_avg": "exp_avg", "row_ms": "row_ms"}, ADAM_STATE),
+        "exp_avg",
+        "betas",
+        DION3_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "ADana": OptimizerSpec(
+        heavyball.ADana,
+        ADanaReference,
+        ADAM_STATE,
+        "exp_avg",
+        "delta",
+        ADANA_HYPERS,
+        settings=lambda opt, param: {
+            "max_lr": next(g["max_lr"] for g in opt.param_groups if any(q is param for q in g["params"]))
+        },
+    ),
+    "DanaStarMK4": OptimizerSpec(
+        heavyball.DanaStarMK4,
+        DanaStarMK4Reference,
+        {"exp_avg": "exp_avg", "rms": "exp_avg_sq", "tau": "tau"},
+        "exp_avg",
+        "delta",
+        ADANA_HYPERS,
+        settings=lambda opt, param: {
+            "max_lr": next(g["max_lr"] for g in opt.param_groups if any(q is param for q in g["params"]))
+        },
+    ),
+    "Adan": OptimizerSpec(
+        heavyball.Adan,
+        AdanReference,
+        {"exp_avg": "exp_avg", "exp_avg_diff": "exp_avg_diff", "rms": "exp_avg_sq", "prev_grad": "prev_grad"},
+        "exp_avg",
+        "betas",
+        ADAN_HYPERS,
+    ),
+    "SinkGD": OptimizerSpec(
+        heavyball.SinkGD,
+        matrix_reference(SinkGDReference, SinkGDVectorReference),
+        matrix_state({}, ADAM_STATE),
+        "step",
+        "betas",
+        SINKGD_HYPERS,
+        core_dtypes=SOAP_DTYPES,
+    ),
+    "APOLLO": OptimizerSpec(
+        heavyball.APOLLO,
+        matrix_reference(APOLLOReference, APOLLOVectorReference),
+        matrix_state(ADAM_STATE, ADAM_STATE),
+        "exp_avg",
+        "betas",
+        APOLLO_HYPERS,
+        core_dtypes=SOAP_DTYPES,
     ),
 }
 

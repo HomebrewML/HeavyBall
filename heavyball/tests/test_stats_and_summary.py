@@ -1,7 +1,7 @@
 """Verification gates for HeavyBall 4's decoupled plugin engine, fast factored `TrueGrad` and dual/
-cross-Gram `SNAT`, custom `StatProducer` / `@transform` extensibility, `ExecutionSummary`,
-`palm`/warmup schedules, `SAM` observation pausing, `Scion` rollback, `cross_layer_sharding="shard"`,
-and world-4 FSDP2/HSDP execution."""
+cross-Gram `SNAT`, custom `StatProducer` / `@transform` extensibility, `init_state` across all
+storage/master-weight modes, `palm`/warmup schedules, `SAM` observation pausing, `Scion` rollback,
+`cross_layer_sharding="shard"`, and world-4 FSDP2/HSDP/TP execution."""
 
 import gc
 import inspect
@@ -23,7 +23,6 @@ from heavyball import (
     SNAT,
     SNAT_KEY,
     TRUEGRAD,
-    ExecutionSummary,
     Optimizer,
     StatKey,
     TrueGrad,
@@ -31,6 +30,7 @@ from heavyball import (
     decay_cells,
     grafted,
     set_param_stat,
+    snat_param_groups,
     transform,
 )
 from heavyball.elementwise import adam, exp_avg, laprop, lion
@@ -51,11 +51,11 @@ def close(a: torch.Tensor, b: torch.Tensor, tol: float = 1e-10) -> bool:
     return torch.allclose(a.double(), b.double(), rtol=tol, atol=tol)
 
 
-def ref_snat(samples: torch.Tensor, damping: float) -> torch.Tensor:
+def ref_snat(samples: torch.Tensor, damping: float, abs_damping: float = 0.0) -> torch.Tensor:
     flat = samples.flatten(1)
     gram = flat @ flat.T
     s = flat.shape[0]
-    reg = gram + (damping * gram.trace() / s) * torch.eye(s, dtype=flat.dtype, device=flat.device)
+    reg = gram + (damping * gram.trace() / s + abs_damping) * torch.eye(s, dtype=flat.dtype, device=flat.device)
     alpha = torch.linalg.solve(reg, torch.ones(s, dtype=flat.dtype, device=flat.device))
     return (samples * alpha.view(s, *(1,) * (samples.ndim - 1))).sum(0)
 
@@ -157,37 +157,64 @@ def test_structural_no_hardcodes() -> None:
     check("optimizer.py contains zero hardcoded plugin/transform names", not hits, f"hits={hits}")
 
 
-def test_summary_exact_bytes() -> None:
+def test_init_state_all_storage_and_master_weights() -> None:
     bad: list[str] = []
-    alloc_delta_max = 0
+    configs = (
+        ("float32", torch.float32, False),
+        ("bfloat16", torch.bfloat16, False),
+        ("bfloat16+8", torch.bfloat16, False),
+        ("bfloat16+16", torch.bfloat16, False),
+        ("float16", torch.float16, False),
+        ("bfloat16+8", torch.bfloat16, True),
+        ("bfloat16+8", torch.bfloat16, "bfloat16+8"),
+    )
     for name, spec in ORACLE_SPECS.items():
-        for storage in ("float32", "bfloat16", "bfloat16+8"):
-            dtype = torch.bfloat16 if storage != "float32" else torch.float32
+        for storage, dtype, mw in configs:
             params = [
                 nn.Parameter(torch.randn(8, 6, device=DEVICE, dtype=dtype) * 0.2),
                 nn.Parameter(torch.randn(6, device=DEVICE, dtype=dtype) * 0.2),
             ]
+            before = [p.detach().clone() for p in params]
             kwargs = dict(spec.kwargs("core"))
             kwargs["storage_dtype"] = storage
+            kwargs["master_weights"] = mw
             if name in ("PSGDKron", "PSGDPRO", "QSGD", "LATHER"):
                 kwargs.update(max_prob=1.0, min_prob=1.0, flat_start=1e9)
             opt = spec.optimizer(params, **kwargs)
-            torch.cuda.synchronize()
-            before = torch.cuda.memory_allocated()
-            summary = opt.summary()
-            torch.cuda.synchronize()
-            after = torch.cuda.memory_allocated()
-            alloc_delta_max = max(alloc_delta_max, after - before)
             opt.init_state()
-            actual = sum(t.numel() * t.element_size() for p in params for t in opt.state[p].values())
-            if not isinstance(summary, ExecutionSummary) or summary.persistent_state_bytes != actual or after != before:
-                bad.append(
-                    f"{name}/{storage}: pred={summary.persistent_state_bytes} actual={actual} delta={after - before}"
+            unchanged = all(torch.equal(p, b) for p, b in zip(params, before))
+            mw_ok = True
+            if mw is True:
+                mw_ok = all(
+                    "param.ecc" in opt.state[p] and opt.state[p]["param.ecc"].dtype is torch.int16 for p in params
                 )
+            elif mw == "bfloat16+8":
+                mw_ok = all(
+                    "param.ecc" in opt.state[p] and opt.state[p]["param.ecc"].dtype is torch.int8 for p in params
+                )
+            else:
+                mw_ok = all("param.ecc" not in opt.state[p] for p in params)
+            ecc_dt_ok = True
+            if storage == "bfloat16+16":
+                ecc_dt_ok = all(
+                    v.dtype is torch.int16
+                    for p in params
+                    for k, v in opt.state[p].items()
+                    if k.endswith(".ecc") and k != "param.ecc"
+                )
+            elif storage == "bfloat16+8":
+                ecc_dt_ok = all(
+                    v.dtype is torch.int8
+                    for p in params
+                    for k, v in opt.state[p].items()
+                    if k.endswith(".ecc") and k != "param.ecc"
+                )
+            if not (unchanged and mw_ok and ecc_dt_ok and all("step" in opt.state[p] for p in params)):
+                bad.append(f"{name}/{storage}/mw={mw}")
     check(
-        f"summary() exact bytes across {len(ORACLE_SPECS) * 3} optimizer/storage configs (0 GPU alloc)",
+        f"init_state() across {len(ORACLE_SPECS) * len(configs)} optimizer/storage/master_weights configs",
         not bad,
-        f"max_alloc_delta={alloc_delta_max} bad={bad[:4]}",
+        f"bad={bad[:4]}",
     )
 
 
@@ -297,8 +324,71 @@ def test_truegrad_and_snat_all_modules() -> None:
         for name, p in mod.named_parameters():
             gs = psg[name]
             ok_tg &= close(p.sum_grad_squared, gs.square().sum(0), 1e-9)
-            ok_sn &= close(p.snat, ref_snat(gs, 0.125), 1e-9)
+            if isinstance(mod, nn.Embedding):
+                ok_sn &= getattr(p, "snat", None) is None
+            else:
+                ok_sn &= close(p.snat, ref_snat(gs, 0.125), 1e-9)
         check(f"TrueGrad+SNAT {label}", ok_tg and ok_sn and bn_clean, f"tg={ok_tg} snat={ok_sn} bn={bn_clean}")
+
+    # Verify relative + absolute damping (including pure abs_damping and extreme scales) against fp64 oracle.
+    for d_label, damp, abs_d, scale in (
+        ("pure_abs", 0.0, 0.25, 1.0),
+        ("combined", 0.1, 0.25, 1.0),
+        ("tiny_scale_abs", 0.0, 1e-36, 1e-18),
+        ("huge_scale_abs", 0.0, 1e36, 1e18),
+        ("tiny_scale_combined", 0.1, 1e-35, 1e-18),
+    ):
+        lin_d = nn.Linear(6, 5, device=DEVICE, dtype=torch.float64)
+        xd = torch.randn(4, 3, 6, device=DEVICE, dtype=torch.float64)
+        wd = torch.randn(4, 3, 5, device=DEVICE, dtype=torch.float64) * scale
+        psg_d = _site_grads_module(lin_d, xd, wd)
+        hd = attach(lin_d, [SNAT(damp, abs_damping=abs_d)], loss_reduction="sum")
+        (lin_d(xd) * wd).sum().backward()
+        hd.remove()
+        # Rescale reference oracle to avoid overflow on 1e18^2 in raw gram = flat @ flat.T
+        ok_d = True
+        for pname, p in lin_d.named_parameters():
+            gs = psg_d[pname]
+            ref_s = max(float(gs.abs().max().item()), math.sqrt(abs_d)) if abs_d > 0 else float(gs.abs().max().item())
+            expected_d = ref_snat(gs / ref_s, damp, abs_d / (ref_s * ref_s)) / ref_s
+            ok_d &= torch.isfinite(p.snat).all().item() and close(p.snat, expected_d, 1e-8)
+        check(f"SNAT damping {d_label} matches fp64 oracle", ok_d)
+
+    # Validate damping checks: both zero or either negative raises ValueError.
+    bad_damps = 0
+    for kwargs in (dict(damping=0.0, abs_damping=0.0), dict(damping=-0.1), dict(damping=0.1, abs_damping=-1e-3)):
+        try:
+            SNAT(**kwargs)
+        except ValueError:
+            bad_damps += 1
+    check("SNAT rejects zero total damping and negative damping", bad_damps == 3)
+
+    # Validate snat_param_groups splits Embedding cleanly, keeps tied Embedding+Linear in SNAT group,
+    # and observe(..., snat_abs_damping=...) forwards abs_damping cleanly.
+    class RoutingNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(8, 4, device=DEVICE, dtype=torch.float64)
+            self.lin = nn.Linear(4, 8, device=DEVICE, dtype=torch.float64)
+            self.tied_emb = nn.Embedding(8, 4, device=DEVICE, dtype=torch.float64)
+            self.tied_head = nn.Linear(4, 8, bias=False, device=DEVICE, dtype=torch.float64)
+            self.tied_head.weight = self.tied_emb.weight
+
+        def forward(self, t: torch.Tensor) -> torch.Tensor:
+            return self.lin(self.emb(t)) + self.tied_head(self.tied_emb(t))
+
+    rnet = RoutingNet()
+    pgs = snat_param_groups(rnet)
+    snat_ids = {id(p) for g in pgs if g.get("gradient") == SNAT_KEY for p in g["params"]}
+    other_ids = {id(p) for g in pgs if g.get("gradient") is None for p in g["params"]}
+    routing_ok = (
+        id(rnet.emb.weight) in other_ids
+        and id(rnet.emb.weight) not in snat_ids
+        and id(rnet.lin.weight) in snat_ids
+        and id(rnet.lin.bias) in snat_ids
+        and id(rnet.tied_emb.weight) in snat_ids
+    )
+    check("snat_param_groups excludes untied Embedding and includes Linear + tied head", routing_ok)
 
     # Verify max_samples guard fails loudly before Gram allocation.
     lin = nn.Linear(4, 4, device=DEVICE, dtype=torch.float64)
@@ -643,8 +733,9 @@ def test_sam_pauses_observation() -> None:
         ref_m.load_state_dict(m.state_dict())
     (ref_m(x) * w).sum().backward()
     with torch.no_grad():
+        g_norm = torch.sqrt(sum(p.grad.square().sum() for p in ref_m.parameters())) + 1e-12
         for p in ref_m.parameters():
-            p.add_(p.grad * 0.1)
+            p.add_(p.grad * (0.1 / g_norm))
     ref_m.zero_grad(set_to_none=True)
     with attach(ref_m, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
         (ref_m(x) * w).sum().backward()
@@ -681,7 +772,7 @@ def test_sam_pauses_observation() -> None:
     )
 
 
-def test_fixed_lather() -> None:
+def test_lather_oracle() -> None:
     torch.manual_seed(13)
     p = nn.Parameter(torch.randn(6, 4, device=DEVICE, dtype=torch.float64) * 0.5)
     spec = ORACLE_SPECS["LATHER"]
@@ -713,26 +804,18 @@ def test_fixed_lather() -> None:
 
 def test_ergonomics_grad_release_and_fast_path_stats() -> None:
     model = nn.Sequential(nn.Linear(8, 6, device=DEVICE), nn.Tanh(), nn.Linear(6, 4, device=DEVICE))
-    opt = heavyball.MuonAdamW(model.parameters(), lr=1e-2)
-    summary = opt.summary()
-    text = str(summary)
-    param_ids = [str(id(p)) for p in model.parameters()]
-    summary_ok = (
-        "ExecutionSummary" in text
-        and "persistent_state:" in text
-        and "estimated_workspace:" in text
-        and "leaves:" in text
-        and all(pid not in text for pid in param_ids)
-    )
     split = heavyball.SplitOpt(
         [
             {"params": [model[0].weight, model[0].bias], "optimizer": heavyball.AdamW, "lr": 1e-2},
             {"params": [model[2].weight, model[2].bias], "optimizer": heavyball.SGD, "lr": 1e-2},
         ]
     )
-    ss = split.summary()
-    split_ok = isinstance(ss, ExecutionSummary) and len(ss.per_param_state_bytes) == 4
-    check("ExecutionSummary.__str__ and SplitOpt.summary()", summary_ok and split_ok)
+    before = [p.detach().clone() for p in model.parameters()]
+    split.init_state()
+    split_ok = all(
+        all(bool(sub.state[p]) for g in sub.param_groups for p in g["params"]) for sub in split.optimizers
+    ) and all(torch.equal(p, b) for p, b in zip(model.parameters(), before))
+    check("SplitOpt.init_state() allocates state without mutating params", split_ok)
 
     # Context manager removes hooks on exit.
     x = torch.randn(4, 8, device=DEVICE)
@@ -782,6 +865,276 @@ def test_ergonomics_grad_release_and_fast_path_stats() -> None:
         raised and alive_err == 0,
         f"raised={raised} alive_err={alive_err}",
     )
+
+
+def test_precision_audit_regressions() -> None:
+    from heavyball.elementwise import caution, orthograd
+    from heavyball.tests.bench_stats import ConvStack, DualNormModel, TransformerStack
+
+    torch.manual_seed(101)
+    # 1. Batched whole-leaf chains with parameter=True (orthograd hook on MuonAdamW / SOAP).
+    for cls, extra in ((heavyball.MuonAdamW, {}), (heavyball.SOAP, {"precondition_frequency": 1})):
+        shapes = [(6, 4)] * 4
+        starts = [torch.randn(s, device=DEVICE, dtype=torch.float64) * 0.5 for s in shapes]
+        bp = [nn.Parameter(t.clone()) for t in starts]
+        sp = [nn.Parameter(t.clone()) for t in starts]
+        hook_kw = {"pre": (orthograd,)} if cls is heavyball.MuonAdamW else {"post": (orthograd,)}
+        bopt = cls(bp, lr=0.05, eps=1e-6, **extra, **hook_kw)
+        sopts = [cls([p], lr=0.05, eps=1e-6, **extra, **hook_kw) for p in sp]
+        for _ in range(3):
+            for p, q in zip(bp, sp):
+                g = torch.randn(p.shape, device=DEVICE, dtype=torch.float64)
+                p.grad, q.grad = g, g.clone()
+            bopt.step()
+            for o in sopts:
+                o.step()
+        gap = max((p - q).abs().max().item() for p, q in zip(bp, sp))
+        check(
+            f"batched {cls.__name__} with parameter=True orthograd matches single-leaf",
+            gap <= 1e-11,
+            f"max_gap={gap:.3e}",
+        )
+
+    # 2. Shampoo delayed-gradient leaf must use identity/eps^-0.25 before first tick (not zero!).
+    p_sh = nn.Parameter(torch.randn(4, 3, device=DEVICE, dtype=torch.float64))
+    p_sh0 = p_sh.detach().clone()
+    # Seed state with an unrelated active matrix so step 1 runs without p_sh, then activate p_sh on step 2.
+    other = nn.Parameter(torch.randn(4, 3, device=DEVICE, dtype=torch.float64))
+    opt_sh = heavyball.Shampoo(
+        [p_sh, other], lr=0.1, betas=(0.0, 0.99), eps=1e-4, weight_decay=0.0, precondition_frequency=10
+    )
+    other.grad = torch.randn_like(other)
+    p_sh.grad = None
+    opt_sh.step()
+    g_delayed = torch.randn_like(p_sh)
+    p_sh.grad = g_delayed.clone()
+    other.grad = None
+    opt_sh.step()
+    # Left and right ops both start at eps^-0.25 * I -> combined factor eps^-0.5 = 100.
+    expected_sh = p_sh0 - 0.1 * (1e-4**-0.5) * g_delayed
+    check(
+        "Shampoo delayed-gradient leaf starts with eps^-0.25 identity preconditioner",
+        close(p_sh, expected_sh, 1e-10),
+        f"moved={(p_sh - p_sh0).norm().item():.3e}",
+    )
+
+    # 3. init_state() -> step() directly (without load_state_dict) on seeds=True optimizers.
+    for name in ("ADOPT", "SOAP", "LATHER", "SUDSAdamW"):
+        spec = ORACLE_SPECS[name]
+        hyper = dict(spec.kwargs("core"))
+        p_init = nn.Parameter(torch.randn(5, 4, device=DEVICE, dtype=torch.float64) * 0.3)
+        p_fresh = nn.Parameter(p_init.detach().clone())
+        o_init = spec.optimizer([p_init], **hyper)
+        o_fresh = spec.optimizer([p_fresh], **hyper)
+        o_init.init_state()
+        ok = True
+        for _ in range(3):
+            g = torch.randn_like(p_init)
+            p_init.grad, p_fresh.grad = g, g.clone()
+            o_init.step()
+            o_fresh.step()
+            ok = ok and torch.isfinite(p_init).all().item() and close(p_init, p_fresh, 1e-12)
+        check(f"init_state() -> step() matches fresh {name} (zero NaN)", ok)
+
+    # 4. ADOPT(second_moment=TRUEGRAD) seeds from stat on step 1 for both graft=True and graft=False.
+    for do_graft in (True, False):
+        lin = nn.Linear(4, 3, bias=False, device=DEVICE, dtype=torch.float64)
+        init_w = lin.weight.detach().clone()
+        o = heavyball.ADOPT(
+            lin.parameters(), lr=0.05, betas=(0.8, 0.9), eps=1e-6, second_moment=TRUEGRAD, graft=do_graft
+        )
+        x1 = torch.tensor([[1.0, 2.0, -1.0, 0.5], [-1.0, -2.0, 1.0, -0.5]], device=DEVICE, dtype=torch.float64)
+        w1 = torch.ones(2, 3, device=DEVICE, dtype=torch.float64)
+        with attach(lin, [TrueGrad()], loss_reduction="sum"):
+            (lin(x1) * w1).sum().backward()
+        tg1 = lin.weight.sum_grad_squared.clone()
+        assert not lin.weight.grad.any() and tg1.any()
+        o.step()
+        o.zero_grad(set_to_none=True)
+        # Step 2 with nonzero grad and matching TrueGrad stat.
+        x2 = torch.randn(3, 4, device=DEVICE, dtype=torch.float64)
+        w2 = torch.randn(3, 3, device=DEVICE, dtype=torch.float64)
+        with attach(lin, [TrueGrad()], loss_reduction="sum"):
+            (lin(x2) * w2).sum().backward()
+        g2 = lin.weight.grad.clone()
+        r_prev = torch.zeros_like(init_w)
+        tr_prev = tg1.sqrt()
+        m_ref = g2 / (tr_prev if not do_graft else r_prev).clamp_min(1e-6)
+        tm_ref = g2 / tr_prev.clamp_min(1e-6)
+        if not do_graft:
+            exp_w = init_w - 0.05 * m_ref
+        else:
+            mass = 1.0 - 0.8
+            exp_w = init_w - 0.05 * tm_ref * (mass * m_ref.norm() / (mass * tm_ref.norm() + 1e-6))
+        o.step()
+        check(f"ADOPT(second_moment=TRUEGRAD, graft={do_graft}) seeds from stat", close(lin.weight, exp_w, 1e-11))
+
+    # 5. caution treats +0.0 and -0.0 gradients symmetrically (masked to 0).
+    p_c = nn.Parameter(torch.ones(4, device=DEVICE, dtype=torch.float64))
+    u_c = torch.tensor([1.0, -1.0, 1.0, -1.0], device=DEVICE, dtype=torch.float64)
+    g_c = torch.tensor([0.0, 0.0, -0.0, -0.0], device=DEVICE, dtype=torch.float64)
+    leaf_c = heavyball.optimizer.Leaf(
+        p_c, g_c, torch.ones((), device=DEVICE), torch.ones((), device=DEVICE), None, 4, 0
+    )
+    out_c = caution(u_c, leaf_c, {}, {})
+    check("caution masks +0.0 and -0.0 gradients symmetrically", torch.equal(out_c, torch.zeros_like(u_c)))
+
+    # 6. TrueGrad balanced extreme scales (X=1e-20, D=1e20), frozen params, 1-D norms, unbatched Conv2d.
+    lin_ext = nn.Linear(4, 3, bias=False, device=DEVICE, dtype=torch.float32)
+    x_ext = torch.full((2, 4), 1e-20, device=DEVICE, dtype=torch.float32)
+    d_ext = torch.full((2, 3), 1e20, device=DEVICE, dtype=torch.float32)
+    with attach(lin_ext, [TrueGrad()], loss_reduction="sum"):
+        (lin_ext(x_ext) * d_ext).sum().backward()
+    tg_ext_ok = torch.isfinite(lin_ext.weight.sum_grad_squared).all().item() and torch.allclose(
+        lin_ext.weight.sum_grad_squared, torch.full_like(lin_ext.weight, 2.0), rtol=1e-5, atol=1e-5
+    )
+    check("TrueGrad balanced extreme scales (1e-20 * 1e20) exact & finite", tg_ext_ok)
+
+    lin_frz = nn.Linear(4, 3, bias=True, device=DEVICE, dtype=torch.float64)
+    lin_frz.weight.requires_grad_(False)
+    x_f = torch.randn(3, 4, device=DEVICE, dtype=torch.float64)
+    with attach(lin_frz, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
+        lin_frz(x_f).square().sum().backward()
+    frz_ok = (
+        getattr(lin_frz.weight, "sum_grad_squared", None) is None
+        and getattr(lin_frz.weight, "snat", None) is None
+        and lin_frz.bias.sum_grad_squared is not None
+        and lin_frz.bias.snat is not None
+    )
+    check("TrueGrad+SNAT skips frozen parameters cleanly", frz_ok)
+
+    ln1d = nn.LayerNorm(5, device=DEVICE, dtype=torch.float64)
+    rn1d = nn.RMSNorm(5, device=DEVICE, dtype=torch.float64)
+    x1d = torch.randn(5, device=DEVICE, dtype=torch.float64)
+    w1d = torch.randn(5, device=DEVICE, dtype=torch.float64)
+    with attach(ln1d, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
+        (ln1d(x1d) * w1d).sum().backward()
+    with attach(rn1d, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
+        (rn1d(x1d) * w1d).sum().backward()
+    n1d_ok = (
+        torch.isfinite(ln1d.weight.sum_grad_squared).all().item()
+        and torch.isfinite(rn1d.weight.sum_grad_squared).all().item()
+    )
+    check("TrueGrad+SNAT handles 1-D LayerNorm and RMSNorm", n1d_ok)
+
+    conv_ub = nn.Conv2d(2, 3, 3, padding=1, device=DEVICE, dtype=torch.float64)
+    conv_b = nn.Conv2d(2, 3, 3, padding=1, device=DEVICE, dtype=torch.float64)
+    with torch.no_grad():
+        conv_b.load_state_dict(conv_ub.state_dict())
+    xc = torch.randn(2, 4, 4, device=DEVICE, dtype=torch.float64)
+    wc = torch.randn(3, 4, 4, device=DEVICE, dtype=torch.float64)
+    with attach(conv_ub, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
+        (conv_ub(xc) * wc).sum().backward()
+    with attach(conv_b, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
+        (conv_b(xc.unsqueeze(0)) * wc.unsqueeze(0)).sum().backward()
+    ub_ok = all(
+        close(pu.sum_grad_squared, pb.sum_grad_squared, 1e-9) and close(pu.snat, pb.snat, 1e-9)
+        for pu, pb in zip(conv_ub.parameters(), conv_b.parameters())
+    )
+    check("TrueGrad+SNAT unbatched 3-D Conv2d matches batched 4-D Conv2d", ub_ok)
+
+    # 7. Batched SNAT multi-layer (DualNormModel, TransformerStack, ConvStack, single-use outer N < S).
+    for label, mod, inp in (
+        ("DualNorm", DualNormModel(width=16, layers=4), torch.randn(8, 6, 16, device=DEVICE, dtype=torch.float64)),
+        ("Transformer", TransformerStack(layers=2, width=16, vocab=32), torch.randint(0, 32, (4, 6), device=DEVICE)),
+        ("ConvStack", ConvStack(layers=3, channels=8), torch.randn(2, 8, 5, 5, device=DEVICE, dtype=torch.float64)),
+    ):
+        mod = mod.to(DEVICE, dtype=torch.float64)
+        h_all = attach(mod, [SNAT(0.125)], loss_reduction="mean")
+        mod(inp).backward()
+        h_all.remove()
+        snat_all = {
+            n: p.snat.detach().clone() for n, p in mod.named_parameters() if getattr(p, "snat", None) is not None
+        }
+        cnt_ok = all(c == 1 for c in h_all.solve_counts.values()) and len(h_all.solve_counts) == len(snat_all)
+        if label == "Transformer":
+            cnt_ok = cnt_ok and getattr(mod.embed.weight, "snat", None) is None
+        # Compare against independent per-parameter unbatched single-leaf snat_direction calls.
+        from heavyball.stats import snat_direction
+
+        mod.zero_grad(set_to_none=True)
+        for p in mod.parameters():
+            p.snat = None
+        cap_ind = []
+        sn_single = SNAT(0.125)
+        h_ind = attach(mod, [sn_single], loss_reduction="mean")
+        orig_solve_many = sn_single._solve_many
+
+        def _serial(items, ctx, _c=cap_ind):
+            out_s = {}
+            for lf, facs in items:
+                out_s[lf] = snat_direction(facs, tuple(lf.shape), 0.125)
+            _c.append(len(items))
+            return out_s
+
+        sn_single._solve_many = _serial  # type: ignore[method-assign]
+        mod(inp).backward()
+        h_ind.remove()
+        sn_single._solve_many = orig_solve_many  # type: ignore[method-assign]
+        match_ok = all(close(p.snat, snat_all[n], 1e-9) for n, p in mod.named_parameters() if n in snat_all) and all(
+            getattr(p, "snat", None) is None for n, p in mod.named_parameters() if n not in snat_all
+        )
+        check(f"batched SNAT {label} matches unbatched snat_direction (1 solve/leaf)", cnt_ok and match_ok)
+
+    # Single-use outer N < S dual path (Linear(4, 3) N=12 with S=24).
+    lin_du = nn.Linear(4, 3, bias=False, device=DEVICE, dtype=torch.float64)
+    x_du = torch.randn(24, 4, device=DEVICE, dtype=torch.float64)
+    w_du = torch.randn(24, 3, device=DEVICE, dtype=torch.float64)
+    with attach(lin_du, [SNAT(0.125)], loss_reduction="sum"):
+        (lin_du(x_du) * w_du).sum().backward()
+    gs_du = w_du[:, :, None] * x_du[:, None, :]
+    check(
+        "SNAT single-use outer N < S dual matches vmap oracle", close(lin_du.weight.snat, ref_snat(gs_du, 0.125), 1e-9)
+    )
+
+    # Embedding is supported by TrueGrad (zeroing padding_idx) and explicitly excluded from SNAT.
+    emb = nn.Embedding(16, 4, padding_idx=0, device=DEVICE, dtype=torch.float64)
+    tok_emb = torch.tensor([1, 4, 0, 1, 2, 5, 1, 3, 6, 1, 2, 0, 1, 7, 3, 1, 8, 2, 0, 1, 9], device=DEVICE)
+    w_emb = torch.randn(tok_emb.numel(), 4, device=DEVICE, dtype=torch.float64)
+    with attach(emb, [TrueGrad(), SNAT(0.125)], loss_reduction="sum"):
+        (emb(tok_emb) * w_emb).sum().backward()
+    gs_emb = torch.zeros((tok_emb.numel(), 16, 4), device=DEVICE, dtype=torch.float64)
+    for s_idx, tok_val in enumerate(tok_emb.tolist()):
+        if tok_val != 0:
+            gs_emb[s_idx, tok_val] = w_emb[s_idx]
+    check(
+        "Embedding TrueGrad matches oracle with padding_idx and SNAT excludes Embedding",
+        close(emb.weight.sum_grad_squared, gs_emb.square().sum(0), 1e-11) and getattr(emb.weight, "snat", None) is None,
+    )
+
+    # 8. Loud ValueError guards (float64 + narrow storage, bad PSGD schedule/rank, missing beta, SignSGD(mars)).
+    bad_guards = []
+    pf64 = nn.Parameter(torch.randn(4, device=DEVICE, dtype=torch.float64))
+    pf64.grad = torch.randn_like(pf64)
+    for label, fn in (
+        ("float64+bfloat16+8", lambda: heavyball.AdamW([pf64], lr=1e-2, storage_dtype="bfloat16+8").step()),
+        ("float64+bfloat16", lambda: heavyball.AdamW([pf64], lr=1e-2, storage_dtype="bfloat16").step()),
+        ("PSGDKron min_prob>1", lambda: heavyball.PSGDKron([pf64], lr=1e-2, min_prob=1.5)),
+        ("PSGDKron decay=0", lambda: heavyball.PSGDKron([pf64], lr=1e-2, decay=0.0)),
+        ("PSGDKron power_iter=0", lambda: heavyball.PSGDKron([pf64], lr=1e-2, precond_update_power_iterations=0)),
+        ("PSGDLRA rank=0", lambda: heavyball.PSGDLRA([pf64], lr=1e-2, rank=0)),
+        ("SignSGD(mars=True)", lambda: heavyball.SignSGD([pf64], lr=1e-2, mars=True)),
+    ):
+        try:
+            fn()
+        except ValueError:
+            bad_guards.append(label)
+    check("loud ValueError guards (float64 narrow, PSGD args, SignSGD mars)", len(bad_guards) == 7, f"{bad_guards}")
+
+    # 9. Public promote/store exports work in a custom @transform with bfloat16+8 whole-leaf batching.
+    @transform("m", whole=True)
+    def custom_ema(u, leaf, state, cells):
+        m = heavyball.promote(state["m"]).lerp(u, 0.5)
+        heavyball.store(state["m"], m)
+        return m
+
+    ps_ex = [nn.Parameter(torch.randn(8, 8, device=DEVICE, dtype=torch.float32)) for _ in range(3)]
+    o_ex = Optimizer(ps_ex, chains=(custom_ema,), lr=0.01, storage_dtype="bfloat16+8")
+    for p in ps_ex:
+        p.grad = torch.randn_like(p)
+    o_ex.step()
+    ex_ok = all("m.ecc" in o_ex.state[p] and torch.isfinite(p).all().item() for p in ps_ex)
+    check("public heavyball.promote/store work in batched bfloat16+8 @transform", ex_ok)
 
 
 def run_mesh(mesh_shape: tuple[int, ...]) -> None:
@@ -939,6 +1292,94 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
             rr = slice(*heavyball.sharding.layout(p).rows)
             shard_ok &= close(p.to_local(), pr[rr], 1e-10)
 
+    # cross_layer_sharding="shard" with mixed replicated + sharded 2-D parameters must agree on owners (no deadlock).
+    mixed_ok = True
+    if len(mesh_shape) == 2:
+        from torch.distributed.tensor import DTensor as _DT, Replicate as _Rep
+
+        sh_m = nn.Linear(6, 8, bias=False, device=DEVICE, dtype=torch.float64)
+        rep_m = nn.Linear(6, 8, bias=False, device=DEVICE, dtype=torch.float64)
+        sh_w0 = sh_m.weight.detach().clone()
+        rep_w0 = rep_m.weight.detach().clone()
+        sh_g0 = torch.randn_like(sh_w0)
+        rep_g0 = torch.randn_like(rep_w0)
+        fully_shard(sh_m, mesh=mesh)
+        rep_dt = nn.Parameter(_DT.from_local(rep_w0.clone(), mesh, [_Rep(), _Rep()], run_check=False))
+        sr = slice(*heavyball.sharding.layout(sh_m.weight).rows)
+        sh_m.weight.grad = _DT.from_local(sh_g0[sr].clone(), mesh, sh_m.weight.placements, run_check=False)
+        rep_dt.grad = _DT.from_local(rep_g0.clone(), mesh, [_Rep(), _Rep()], run_check=False)
+        mix_opt = heavyball.MuonAdamW([rep_dt, sh_m.weight], lr=0.05, cross_layer_sharding="shard")
+        mix_opt.step()
+        # Verify owner agreement within shard group for sharded leaf.
+        owners_t = torch.tensor([mix_opt._owners[id(sh_m.weight)]], device=DEVICE)
+        g_list = [
+            torch.empty_like(owners_t) for _ in range(len(heavyball.sharding.layout(sh_m.weight).group_members(r)))
+        ]
+        dist.all_gather(g_list, owners_t, group=mesh.get_group(1))
+        mixed_ok = all(torch.equal(g_list[0], item) for item in g_list) and mix_opt._owners[id(rep_dt)] == r
+
+    # FSDP2/HSDP whole-leaf chain with parameter=True (orthograd): 4 leaves (unbatched) and 8 leaves (batched).
+    from heavyball.elementwise import orthograd
+
+    og_ok = True
+    for n_leaves in (4, 8):
+        og_net = nn.ModuleList(
+            [nn.Linear(6, 6, bias=False, device=DEVICE, dtype=torch.float64) for _ in range(n_leaves)]
+        )
+        og_ref_ws = [l.weight.detach().clone() for l in og_net]
+        og_gs = [torch.randn_like(w) for w in og_ref_ws]
+        for l in og_net:
+            fully_shard(l, mesh=mesh)
+        for l, g in zip(og_net, og_gs):
+            rr = slice(*heavyball.sharding.layout(l.weight).rows)
+            l.weight.grad = torch.distributed.tensor.DTensor.from_local(
+                g[rr].clone(),
+                mesh,
+                l.weight.placements,
+                run_check=False,
+                shape=l.weight.shape,
+                stride=l.weight.stride(),
+            )
+        heavyball.MuonAdamW(og_net.parameters(), lr=0.05, eps=1e-6, pre=(orthograd,)).step()
+        og_single = nn.ModuleList(
+            [nn.Linear(6, 6, bias=False, device=DEVICE, dtype=torch.float64) for _ in range(n_leaves)]
+        )
+        with torch.no_grad():
+            for l, w0 in zip(og_single, og_ref_ws):
+                l.weight.copy_(w0)
+        for l, g in zip(og_single, og_gs):
+            l.weight.grad = g.clone()
+        heavyball.MuonAdamW(
+            og_single.parameters(), lr=0.05, eps=1e-6, pre=(orthograd,), cross_layer_sharding=False
+        ).step()
+        og_ok &= all(
+            close(ls.weight.to_local(), lr_.weight[slice(*heavyball.sharding.layout(ls.weight).rows)], 1e-10)
+            for ls, lr_ in zip(og_net, og_single)
+        )
+
+    # Shard(1) TP placement works natively across AdamW, MuonAdamW, Oblique, and row_ball() matching single-GPU exactly.
+    from torch.distributed.tensor import Replicate as _Rep, Shard as _Sh, distribute_tensor as _dist_tensor
+
+    tp_placements = [_Sh(1)] if len(mesh_shape) == 1 else [_Rep(), _Sh(1)]
+    tp_ok = True
+    for tp_cls, tp_kw in (
+        (heavyball.AdamW, dict(lr=0.05, eps=1e-6)),
+        (heavyball.MuonAdamW, dict(lr=0.05, eps=1e-6)),
+        (heavyball.Oblique, dict(lr=0.05)),
+        (heavyball.AdamW, dict(lr=0.05, eps=1e-6, post=(heavyball.row_ball(1.5),))),
+    ):
+        torch.manual_seed(777)
+        w_full = torch.randn(6, 8, device=DEVICE, dtype=torch.float64)
+        g_full = torch.randn(6, 8, device=DEVICE, dtype=torch.float64)
+        tp_p = nn.Parameter(_dist_tensor(w_full.clone(), mesh, tp_placements))
+        tp_p.grad = _dist_tensor(g_full.clone(), mesh, tp_placements)
+        lay_tp = heavyball.sharding.layout(tp_p)
+        ref_p = nn.Parameter(w_full.clone())
+        ref_p.grad = g_full.clone()
+        tp_cls([tp_p], **tp_kw).step()
+        tp_cls([ref_p], cross_layer_sharding=False, **tp_kw).step()
+        tp_ok &= close(tp_p.to_local(), ref_p[lay_tp.local_slice], 1e-10)
+
     # Global max_samples guard must raise cleanly on ALL ranks without deadlocking.
     with attach(
         model,
@@ -983,6 +1424,9 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
             int(whole_stat_ok),
             int(shard_ok),
             int(mm_raised),
+            int(mixed_ok),
+            int(og_ok),
+            int(tp_ok),
         ],
         dtype=torch.int64,
         device=DEVICE,
@@ -1006,6 +1450,15 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
         check(f"mesh {mesh_shape} whole-leaf transform gathers sharded custom stat", bool(flags[6].item()))
         check(f"mesh {mesh_shape} cross_layer_sharding='shard' stays within replica shard group", bool(flags[7].item()))
         check(f"mesh {mesh_shape} global SNAT raises on mismatched observed param sets", bool(flags[8].item()))
+        check(f"mesh {mesh_shape} shard mode mixed replicated+sharded agrees on owners", bool(flags[9].item()))
+        check(
+            f"mesh {mesh_shape} whole-leaf parameter=True orthograd (unbatched+batched) matches single",
+            bool(flags[10].item()),
+        )
+        check(
+            f"mesh {mesh_shape} Shard(1) TP native support (AdamW/MuonAdamW/Oblique/row_ball) matches single",
+            bool(flags[11].item()),
+        )
         print(
             f"SUMMARY passed={sum(RESULTS)} failed={len(RESULTS) - sum(RESULTS)} total={len(RESULTS)} skipped=0 "
             f"device={torch.cuda.get_device_name()} torch={torch.__version__} mode={heavyball.MODE}",
@@ -1024,7 +1477,7 @@ def main() -> None:
     assert torch.cuda.is_available() and torch.ones((), device=DEVICE).is_cuda
     for fn in (
         test_structural_no_hardcodes,
-        test_summary_exact_bytes,
+        test_init_state_all_storage_and_master_weights,
         test_unused_stat_rejection,
         test_truegrad_and_snat_all_modules,
         test_tied_and_custom_module_handlers,
@@ -1032,8 +1485,9 @@ def main() -> None:
         test_extensibility_features,
         test_palm_ademamix_warmup_and_scion_rollback,
         test_sam_pauses_observation,
-        test_fixed_lather,
+        test_lather_oracle,
         test_ergonomics_grad_release_and_fast_path_stats,
+        test_precision_audit_regressions,
     ):
         try:
             fn()

@@ -209,10 +209,15 @@ def test_extreme_finite_scales():
         "KLShampoo",
         "HeavyKLShampoo",
         "Shampoo",
+        "SophiaG",
+        "OnlineKLShampoo",
+        "SPlus",
     }
     gen = torch.Generator(device=DEVICE).manual_seed(43)
     base = torch.randn(4, 3, generator=gen, device=DEVICE, dtype=torch.float32)
     for name, spec in ORACLE_SPECS.items():
+        # Clear previous optimizer class frames so 57 distinct classes do not trip Dynamo's shared limit.
+        torch._dynamo.reset()
         big = 1e15 if name in quadratic else 1e20
         for label, scale in (("tiny", 1e-20), ("large", big)):
             hyper = dict(spec.kwargs("core"))

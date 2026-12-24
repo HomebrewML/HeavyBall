@@ -89,7 +89,7 @@ def main():
     u = torch.randn(5, 4, device="cuda", dtype=torch.float64)
     q0 = torch.randn(5, 5, device="cuda", dtype=torch.float64).triu()
     q1 = torch.randn(4, 4, device="cuda", dtype=torch.float64).triu()
-    ours_qsgd = heavyball.matrix.kron_precondition(u, {"q0": q0, "q1": q1}, 2, use_cache=False, sqrt=True)
+    ours_qsgd = heavyball.matrix._apply_kron_list(u, [q0, q1], 2, 0, sqrt=True)
     # heavyball_main expects a leading batch dim (ndim == 3 for matrix factors and 2D grads).
     theirs_qsgd = heavyball_main.utils.psgd_precond_grad(
         u.unsqueeze(0), [q0.unsqueeze(0), q1.unsqueeze(0)], sqrt=True

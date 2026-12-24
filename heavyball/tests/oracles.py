@@ -1376,3 +1376,1044 @@ def matrix_reference(matrix, vector):
             return matrix(param) if param.ndim >= 2 else vector(param)
 
     return Dispatch
+
+
+# ---- Independent fp64 oracles for SophiaG, PSGDNS4/PSGDQuad, OnlineKLShampoo, SPlus, Dion/Dion2/Dion3
+
+
+_ORACLE_POLAR_EXPRESS = (
+    (8.156554524902461, -22.48329292557795, 15.878769915207462),
+    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+    (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+)
+_ORACLE_CANS = (
+    (5.182503604966906, -5.178098480082684),
+    (2.586120737395915, -0.6479542005271643),
+    (2.567364126726186, -0.6454968804392178),
+    (2.520560084348265, -0.6393528082067044),
+    (2.410759275435182, -0.6248683598710716),
+    (2.1883348130094173, -0.5952022073798908),
+    (1.8595760874873613, -0.5504490972723968),
+    (1.589020160467417, -0.5126569802066718),
+    (1.5051653981684994, -0.5007377068751799),
+    (1.5, -0.5),
+)
+
+
+def _oracle_polar_express(g: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    x = g.double()
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) * 1.02 + eps)
+    tall = x.shape[-2] > x.shape[-1]
+    if tall:
+        x = x.mT
+    for a, b, c in _ORACLE_POLAR_EXPRESS:
+        s = x @ x.mT
+        x = a * x + (b * s + c * (s @ s)) @ x
+    return x.mT if tall else x
+
+
+def _oracle_cans_inv_sqrt(s: torch.Tensor) -> torch.Tensor:
+    sd = s.double()
+    d = sd.shape[-1]
+    diag = sd.diagonal(dim1=-2, dim2=-1)
+    m = diag.sum(-1) / d
+    f_n = sd.norm(dim=(-2, -1)) / math.sqrt(d)
+    ws = m + ((f_n + m) * (f_n - m)).clamp_min(0.0).sqrt() * math.sqrt(max(d - 1, 0))
+    abs_s = sd.abs()
+    ds = abs_s.sum(-1).clamp_min(1e-12)
+    minc = ((abs_s @ ds.unsqueeze(-1)).squeeze(-1) / ds).amax(-1)
+    l_bound = torch.minimum(ws, minc).clamp_min(1e-300) * 1.01
+    y = sd / l_bound.unsqueeze(-1).unsqueeze(-1)
+    eye = torch.eye(d, dtype=torch.float64, device=sd.device)
+    z = _ORACLE_CANS[0][0] * eye + _ORACLE_CANS[0][1] * y
+    y = _ORACLE_CANS[0][0] * y + _ORACLE_CANS[0][1] * (y @ y)
+    for a, b in _ORACLE_CANS[1:-1]:
+        p = z @ y
+        y = a * y + b * (y @ p)
+        z = a * z + b * (p @ z)
+    a, b = _ORACLE_CANS[-1]
+    p = z @ y
+    w = (a * z + b * (p @ z)) * torch.rsqrt(l_bound).unsqueeze(-1).unsqueeze(-1)
+    return 0.5 * (w + w.mT)
+
+
+class SophiaGReference(Reference):
+    keys = ("exp_avg", "hessian")
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        betas=(0.965, 0.99),
+        rho=0.04,
+        eps=1e-15,
+        weight_decay=0.1,
+        bs=1.0,
+        hessian_update_every=None,
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        g = grad.detach().double()
+        self.exp_avg = self.exp_avg.lerp(g, 1.0 - betas[0])
+        if hessian_update_every is not None:
+            step_n = self.age if count is None else count
+            if step_n % hessian_update_every == 1 % hessian_update_every:
+                self.hessian = self.hessian.lerp(g.square(), 1.0 - betas[1])
+        denom = rho * bs * self.hessian + eps
+        upd = self.exp_avg.sign() * (self.exp_avg.abs() / denom).clamp(max=1.0)
+        self.apply(upd, lr, weight_decay)
+
+
+class OnlineKLShampooReference(Reference):
+    keys = ("exp_avg",)
+
+    def __init__(self, param):
+        super().__init__(param)
+        self.s_left = None
+        self.p_left = None
+        self.s_right = None
+        self.p_right = None
+        self.seeded = False
+        self.max_lr = None
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        betas=(0.9684, 0.9482),
+        eps=1e-9,
+        weight_decay=0.0303,
+        max_precond_dim=2048,
+        shape_scaling=True,
+        max_lr=None,
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        g_raw = grad.detach().double()
+        if max_lr is not None:
+            self.max_lr = max_lr
+        elif self.max_lr is None:
+            self.max_lr = lr
+        if g_raw.ndim < 2:
+            h1, o1 = coefficients(betas[0], self.age)
+            h2, o2 = coefficients(betas[1], self.age)
+            if not hasattr(self, "exp_avg_sq"):
+                self.exp_avg_sq = torch.zeros_like(g_raw)
+            self.exp_avg = self.exp_avg * h1 + g_raw * o1
+            self.exp_avg_sq = self.exp_avg_sq * h2 + g_raw.square() * o2
+            eff_wd = weight_decay * lr / self.max_lr
+            self.apply(self.exp_avg / self.exp_avg_sq.sqrt().clamp_min(eps), lr, eff_wd)
+            return
+        if g_raw.ndim == 3:
+            n_batch, m, n = g_raw.shape
+        else:
+            n_batch, m, n = 1, g_raw.shape[0], math.prod(g_raw.shape[1:])
+        g = g_raw.reshape(n_batch, m, n)
+        if not self.seeded:
+            self.seeded = True
+            frob_sq = g.square().sum(dim=(-2, -1))
+            if 1 < m <= max_precond_dim:
+                gg = torch.bmm(g, g.mT)
+                s_a = torch.sqrt(m / (n * frob_sq + eps)).view(n_batch, 1, 1) * (0.5 * (gg + gg.mT))
+                k_a = s_a.square().sum(dim=(-2, -1)).sqrt() / math.sqrt(m)
+                s_a = s_a + (k_a.view(n_batch, 1, 1) + eps) * torch.eye(m, dtype=torch.float64, device=g.device)
+                self.s_left = s_a
+                self.p_left = _oracle_cans_inv_sqrt(s_a)
+            if 1 < n <= max_precond_dim:
+                gg = torch.bmm(g.mT, g)
+                s_b = torch.sqrt(n / (m * frob_sq + eps)).view(n_batch, 1, 1) * (0.5 * (gg + gg.mT))
+                k_b = s_b.square().sum(dim=(-2, -1)).sqrt() / math.sqrt(n)
+                s_b = s_b + (k_b.view(n_batch, 1, 1) + eps) * torch.eye(n, dtype=torch.float64, device=g.device)
+                self.s_right = s_b
+                self.p_right = _oracle_cans_inv_sqrt(s_b)
+        b1, b2 = betas
+        mom = self.exp_avg.reshape(n_batch, m, n).lerp(g, 1.0 - b1)
+        self.exp_avg = mom.view_as(self.param)
+        n_t = g.lerp(mom, b1)
+        p_a_old, p_b_old = self.p_left, self.p_right
+        if self.s_left is not None:
+            gpb = torch.bmm(g, p_b_old) if p_b_old is not None else g
+            s_a = self.s_left * b2 + torch.bmm(gpb, gpb.mT) * ((1.0 - b2) / n)
+            s_a = 0.5 * (s_a + s_a.mT) + eps * torch.eye(m, dtype=torch.float64, device=g.device)
+            self.s_left = s_a
+            self.p_left = _oracle_cans_inv_sqrt(s_a)
+        if self.s_right is not None:
+            pag = torch.bmm(p_a_old, g) if p_a_old is not None else g
+            s_b = self.s_right * b2 + torch.bmm(pag.mT, pag) * ((1.0 - b2) / m)
+            s_b = 0.5 * (s_b + s_b.mT) + eps * torch.eye(n, dtype=torch.float64, device=g.device)
+            self.s_right = s_b
+            self.p_right = _oracle_cans_inv_sqrt(s_b)
+        out = torch.bmm(self.p_left, n_t) if self.p_left is not None else n_t
+        out = torch.bmm(out, self.p_right) if self.p_right is not None else out
+        c_mom = (((1.0 - b1) / (1.0 + b1)) * (1.0 + 2.0 * b1 - 2.0 * b1**3)) ** -0.5
+        s_shape = ((m / n) ** 0.5 / (m**0.5 + n**0.5)) if shape_scaling else 1.0
+        eff_wd = weight_decay * lr / self.max_lr
+        self.apply((out * (c_mom * s_shape)).view_as(self.param), lr, eff_wd)
+
+
+class SPlusReference(Reference):
+    keys = ("exp_avg", "ema")
+
+    def __init__(self, param):
+        super().__init__(param)
+        self.left = None
+        self.right = None
+        self.qleft = None
+        self.qright = None
+        self.seeded = False
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        betas=(0.9, 0.999),
+        ema_rate=0.999,
+        inverse_every=100,
+        eps=1e-30,
+        weight_decay=0.01,
+        max_dim=10000,
+        nonstandard_constant=0.001,
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        g = grad.detach().double()
+        b1, b2 = betas
+        self.exp_avg = self.exp_avg.lerp(g, 1.0 - b1)
+        is_mat = (
+            g.ndim == 2
+            and (g.shape[0] < max_dim or g.shape[1] < max_dim)
+            and g.shape[0] <= max_dim
+            and g.shape[1] <= max_dim
+        )
+        if is_mat:
+            if not self.seeded:
+                self.seeded = True
+                if g.shape[0] < max_dim:
+                    self.left = torch.zeros(g.shape[0], g.shape[0], dtype=torch.float64, device=g.device)
+                    self.qleft = torch.eye(g.shape[0], dtype=torch.float64, device=g.device)
+                if g.shape[1] < max_dim:
+                    self.right = torch.zeros(g.shape[1], g.shape[1], dtype=torch.float64, device=g.device)
+                    self.qright = torch.eye(g.shape[1], dtype=torch.float64, device=g.device)
+            m_rot = self.exp_avg
+            if self.qleft is not None:
+                m_rot = self.qleft.T @ m_rot
+                self.left = self.left.lerp(g @ g.T, 1.0 - b2)
+            if self.qright is not None:
+                m_rot = m_rot @ self.qright
+                self.right = self.right.lerp(g.T @ g, 1.0 - b2)
+            u = m_rot.sign()
+            if self.qleft is not None:
+                u = self.qleft @ u
+            if self.qright is not None:
+                u = u @ self.qright.T
+            step_n = self.age if count is None else count
+            if step_n == 1 or step_n % inverse_every == 0:
+                if self.left is not None:
+                    s = torch.maximum(self.left.abs().amax(), torch.tensor(eps, dtype=torch.float64, device=g.device))
+                    s_safe = s if (torch.isfinite(s) and s > 0) else torch.ones_like(s)
+                    eye = torch.eye(self.left.shape[0], dtype=torch.float64, device=g.device)
+                    self.qleft = torch.linalg.eigh(self.left / s_safe + (eps / s_safe) * eye).eigenvectors
+                if self.right is not None:
+                    s = torch.maximum(self.right.abs().amax(), torch.tensor(eps, dtype=torch.float64, device=g.device))
+                    s_safe = s if (torch.isfinite(s) and s > 0) else torch.ones_like(s)
+                    eye = torch.eye(self.right.shape[0], dtype=torch.float64, device=g.device)
+                    self.qright = torch.linalg.eigh(self.right / s_safe + (eps / s_safe) * eye).eigenvectors
+            scaled_lr = lr * (2.0 / (g.shape[0] + g.shape[1]))
+        else:
+            u = self.exp_avg.sign()
+            scaled_lr = lr * nonstandard_constant
+        p_new = self.param - scaled_lr * u
+        self.ema = self.ema.lerp(p_new, 1.0 - ema_rate)
+        self.param = p_new * (1.0 - scaled_lr * weight_decay)
+
+
+class DionVectorReference(HB3AdamReference):
+    def step(self, grad, **hyper):
+        drop = ("mu", "rank", "rank_fraction", "fraction", "ef_decay", "muon_beta2", "adjust_lr", "use_polar_express")
+        super().step(grad, **{k: v for k, v in hyper.items() if k not in drop})
+
+
+class DionReference(Reference):
+    keys = ("exp_avg",)
+
+    def __init__(self, param):
+        super().__init__(param)
+        self.Q = None
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        mu=0.95,
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+        eps=1e-8,
+        rank=None,
+        rank_fraction=0.25,
+        adjust_lr="spectral_norm",
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        g = grad.detach().double().flatten(1)
+        rows, cols = g.shape
+        small = min(rows, cols)
+        r = min(rank if rank is not None else max(1, math.ceil(rank_fraction * small)), small)
+        if self.Q is None:
+            q = _oracle_hash_normal(torch.empty(small, r, dtype=torch.float64, device=g.device), 1)
+            self.Q = q / q.norm(dim=0, keepdim=True)
+        m = self.exp_avg.flatten(1) + g
+        trans = rows < cols
+        w = m.T if trans else m
+        p_raw = w @ self.Q
+        p_norm = p_raw.norm()
+        if p_norm.item() == 0.0:
+            p_orth = torch.zeros_like(p_raw)
+        else:
+            p_top = p_raw.abs().amax()
+            p_scaled = p_raw / p_top
+            p_snorm = p_top * p_scaled.norm()
+            p_orth, _ = torch.linalg.qr(p_raw / p_snorm)
+        r_mat = w.T @ p_orth
+        m = m - (1.0 - mu) * ((r_mat @ p_orth.T) if trans else (p_orth @ r_mat.T))
+        self.exp_avg = m.view_as(self.param)
+        rn = r_mat.norm(dim=0, keepdim=True)
+        q_new = torch.where(rn > torch.finfo(torch.float64).tiny, r_mat / (rn + eps), self.Q)
+        self.Q = q_new
+        out = (q_new @ p_orth.T) if trans else (p_orth @ q_new.T)
+        if adjust_lr == "spectral_norm":
+            scale = math.sqrt(rows / cols)
+        elif adjust_lr == "rms_norm":
+            scale = 0.2 * math.sqrt(max(rows, cols))
+        else:
+            scale = 1.0
+        self.apply((out * scale).view_as(self.param), lr, weight_decay)
+
+
+class Dion2Reference(Reference):
+    keys = ("exp_avg",)
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        fraction=0.25,
+        ef_decay=0.95,
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+        eps=1e-8,
+        adjust_lr="spectral_norm",
+        use_polar_express=True,
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        m = (self.exp_avg + grad.detach().double()).flatten(1)
+        rows, cols = m.shape
+        select_dim = 0 if rows <= cols else 1
+        norm_dim = 1 - select_dim
+        n_sel = rows if select_dim == 0 else cols
+        k = min(max(1, math.ceil(fraction * n_sel)), n_sel)
+        _, idx = torch.topk(m.abs().sum(dim=norm_dim), k, sorted=False)
+        sub = m.index_select(select_dim, idx)
+        m_next = m.clone()
+        if select_dim == 0:
+            m_next[idx] = sub * ef_decay
+        else:
+            m_next[:, idx] = sub * ef_decay
+        self.exp_avg = m_next.view_as(self.param)
+        ortho = _oracle_polar_express(sub) if use_polar_express else _oracle_newton_schulz(sub)
+        out = torch.zeros_like(m)
+        if select_dim == 0:
+            out[idx] = ortho
+        else:
+            out[:, idx] = ortho
+        if adjust_lr == "spectral_norm":
+            scale = math.sqrt(rows / cols)
+        elif adjust_lr == "rms_norm":
+            scale = 0.2 * math.sqrt(max(rows, cols))
+        else:
+            scale = 1.0
+        self.apply((out * scale).view_as(self.param), lr, weight_decay)
+
+
+class Dion3Reference(Reference):
+    keys = ("exp_avg", "row_ms")
+
+    def __init__(self, param):
+        super().__init__(param)
+        self.row_ms = torch.zeros((param.shape[0], 1), dtype=torch.float64, device=param.device)
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        fraction=0.25,
+        mu=0.95,
+        muon_beta2=0.95,
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+        eps=1e-8,
+        adjust_lr="spectral_norm",
+        use_polar_express=True,
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        m = (self.exp_avg + grad.detach().double()).flatten(1)
+        rows, cols = m.shape
+        k = min(max(1, math.ceil(fraction * rows)), rows)
+        _, idx = torch.topk(m.abs().sum(dim=1), k, sorted=False)
+        sub = m[idx]
+        m_next = m.clone()
+        m_next[idx] = sub * mu
+        self.exp_avg = m_next.view_as(self.param)
+        ortho = _oracle_polar_express(sub) if use_polar_express else _oracle_newton_schulz(sub)
+        norm_u = ortho.norm()
+        v_sel = self.row_ms[idx].lerp(ortho.square().mean(dim=-1, keepdim=True), 1.0 - muon_beta2)
+        self.row_ms[idx] = v_sel
+        ortho = ortho / (v_sel.sqrt() + eps)
+        ortho = ortho * (norm_u / ortho.norm().clamp_min(eps))
+        out = torch.zeros_like(m)
+        out[idx] = ortho
+        if adjust_lr == "spectral_norm":
+            scale = math.sqrt(rows / cols)
+        elif adjust_lr == "rms_norm":
+            scale = 0.2 * math.sqrt(max(rows, cols))
+        else:
+            scale = 1.0
+        self.apply((out * scale).view_as(self.param), lr, weight_decay)
+
+
+class PSGDNS4Reference:
+    """Independent fp64 oracle for PSGDNS4 / PSGDQuad across all 6 Lie-group geometries."""
+
+    @classmethod
+    def from_param(cls, param, index=0):
+        return cls(param)
+
+    def __init__(self, param):
+        self.param = param.detach().double().clone()
+        self.exp_avg = torch.zeros_like(self.param)
+        self.qs = None
+        self.lbs = None
+        self.age = 0
+        self.updates = 0
+        self.cum_prob = 0.0
+
+    def _norm_lb(self, m, counter, sub_dim, half_iters, spd, offset):
+        if sub_dim <= 0:
+            top = m.abs().amax().clamp_min(1e-300)
+            a = m / top
+            rn = a.norm(dim=-1)
+            x = a[rn.argmax()] / rn.max().clamp_min(1e-300)
+            for _ in range(half_iters):
+                v = x @ a.T
+                x = torch.nn.functional.normalize(v @ a.T, dim=-1)
+            return (x @ a.T).norm() * top
+        top = (m.diagonal().amax().clamp_min(0.0) if spd else m.abs().amax()) + torch.finfo(
+            torch.float64
+        ).smallest_normal
+        a = m / top
+        d = a.shape[-1]
+        idx = offset + torch.arange(sub_dim * d, device=a.device, dtype=torch.int64) + int(counter) * (sub_dim * d)
+
+        def mix(x):
+            x = x * -7046029254386353131 + 0x9E3779B97F4A7C15
+            x = (x ^ (x >> 30)) * -4658895280553007687
+            x = (x ^ (x >> 27)) * -7723592293110705685
+            return x ^ (x >> 31)
+
+        def unif(x):
+            return ((x >> 11) & ((1 << 53) - 1)).to(torch.float64) / float(1 << 53) + 2.0**-54
+
+        u1, u2 = unif(mix(idx)), unif(mix(idx + 0x632BE59BD9B4E019))
+        v = ((-2 * u1.log()).sqrt() * (2 * math.pi * u2).cos()).view(sub_dim, d)
+        row = a[a.norm(dim=-1).argmax() : a.norm(dim=-1).argmax() + 1]
+        v = row + torch.where((row * v).sum(-1, keepdim=True) >= 0, 1.0, -1.0) * v
+        for _ in range(half_iters):
+            v = v @ a
+            v = v / (v.norm(dim=-1, keepdim=True) + torch.finfo(torch.float64).smallest_normal)
+            v = v @ a
+        return top * v.norm(dim=-1).amax()
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        beta=0.95,
+        weight_decay=0.3,
+        geometry="q0.5eq1.5",
+        max_size_triangular=float("inf"),
+        min_ndim_triangular=2,
+        max_skew=1.0,
+        memory_save_mode=None,
+        momentum_into_precond_update=True,
+        nesterov=True,
+        cached=False,
+        exp_avg_input=True,
+        precond_dtype=None,
+        lower_bound_beta=0.9,
+        dampening=1e-9,
+        relative_damping=None,
+        subspace_dim=None,
+        precond_update_power_iterations=2,
+        precond_lr=0.5,
+        precond_lr_min=0.1,
+        precond_lr_decay=0.999,
+        procrustes_max_step=0.125,
+        procrustes_steps=2,
+        balance_every=100,
+        max_prob=1.0,
+        min_prob=0.05,
+        decay=0.999,
+        flat_start=1000,
+        adjust_lr=None,
+        update_clipping=None,
+        count=None,
+    ):
+        if grad is None:
+            return
+        self.age += 1
+        g = grad.detach().double()
+        step_n = self.age if count is None else count
+        if self.qs is None:
+            scale = _oracle_kron_scale(g)
+            if geometry in ("quad4p", "pro4p"):
+                scale = scale * scale
+            if g.ndim < 2:
+                self.qs = [torch.full_like(g, scale)]
+                self.lbs = [torch.zeros((), dtype=torch.float64, device=g.device)]
+            else:
+                shape = tuple(g.shape)
+                total = math.prod(shape)
+                f_scale = scale ** (1.0 / len(shape))
+                self.qs = [
+                    f_scale
+                    * (
+                        torch.ones(s, dtype=torch.float64, device=g.device)
+                        if (
+                            s == 1
+                            or s > max_size_triangular
+                            or len(shape) < min_ndim_triangular
+                            or (max_skew is not None and s * s > max_skew * total)
+                        )
+                        else torch.eye(s, dtype=torch.float64, device=g.device)
+                    )
+                    for s in shape
+                ]
+                self.lbs = [torch.zeros((), dtype=torch.float64, device=g.device) for _ in shape]
+        if exp_avg_input:
+            t = self.age - 1
+            b_t = min(t / (t + 1.0), beta)
+            self.exp_avg = self.exp_avg.lerp(g, 1.0 - b_t)
+            u = g.lerp(self.exp_avg, b_t) if nesterov else self.exp_avg
+        else:
+            u = g
+        eff_lr = (
+            precond_lr
+            if (precond_lr_decay >= 1.0 or precond_lr_min >= precond_lr)
+            else max(precond_lr_min, precond_lr * precond_lr_decay ** max(step_n - flat_start, 0))
+        )
+        rel = torch.finfo(torch.float64).eps if relative_damping is None else relative_damping
+        sub_dim = 32 if subspace_dim is None else subspace_dim
+        direct_p = geometry in ("quad4p", "pro4p")
+        prob = max(min_prob, max_prob * decay ** max(step_n - flat_start, 0))
+        before = self.cum_prob
+        self.cum_prob = before + prob
+        tick = int(self.cum_prob) > int(before)
+        if tick:
+            self.updates += 1
+            src = u if momentum_into_precond_update else g
+            v = _oracle_hash_normal(src, self.age)
+            h = src + (dampening + rel * src.abs()) * v
+            if g.ndim < 2:
+                q = self.qs[0]
+                if geometry == "eq":
+                    t1, t2 = (q * h).square(), (v / q).square()
+                    ell = (t1 + t2).max() if t1.numel() else torch.zeros((), dtype=torch.float64, device=g.device)
+                    lb = self.lbs[0]
+                    ell = torch.maximum(ell, lb + (ell - lb) * (1.0 - lower_bound_beta))
+                    self.lbs[0] = ell
+                    self.qs[0] = q - q * (t1 - t2) / ell.clamp_min(1e-300) * eff_lr
+                else:
+                    cov = (h * (q if direct_p else q.square())).square()
+                    ell = (cov.max() if cov.numel() else torch.zeros((), dtype=torch.float64, device=g.device)) + 1.0
+                    lb = self.lbs[0]
+                    ell = torch.maximum(ell, lb + (ell - lb) * (1.0 - lower_bound_beta))
+                    self.lbs[0] = ell
+                    step_s = eff_lr / ell.clamp_min(1e-300)
+                    if geometry == "quad":
+                        gain = 1.0 - 0.5 * step_s * (cov - 1.0)
+                        self.qs[0] = q * gain * gain
+                    elif geometry == "quad4p":
+                        gain = 1.0 - step_s * (cov - 1.0)
+                        self.qs[0] = q * gain * gain
+                    else:
+                        self.qs[0] = q * (1.0 - step_s * (cov - 1.0))
+            else:
+                if self.updates % balance_every == 0:
+                    self.qs = _oracle_balance_factors(self.qs)
+                ndim = g.ndim
+                total = g.numel()
+                if geometry == "eq":
+                    a, b = h, v
+                    for i, q in enumerate(self.qs):
+                        if q.ndim == 1:
+                            sh = [1] * ndim
+                            sh[i] = -1
+                            a, b = a * q.view(sh), b / q.view(sh)
+                        else:
+                            mv = a.movedim(i, -1)
+                            a = (mv @ q.T).movedim(-1, i)
+                            mv = b.movedim(i, -1)
+                            b = (
+                                torch.linalg.solve_triangular(q, mv.reshape(-1, q.shape[-1]), upper=True, left=False)
+                                .view(mv.shape)
+                                .movedim(-1, i)
+                            )
+                    for i, q in enumerate(self.qs):
+                        ai = a.movedim(i, -1).reshape(-1, q.shape[-1])
+                        bi = b.movedim(i, -1).reshape(-1, q.shape[-1])
+                        lb = self.lbs[i]
+                        if q.ndim == 1:
+                            t1, t2 = ai.square().sum(0), bi.square().sum(0)
+                            ell = torch.maximum((t1 + t2).max(), lb + ((t1 + t2).max() - lb) * (1.0 - lower_bound_beta))
+                            self.lbs[i] = ell
+                            self.qs[i] = q - q * (t1 - t2) / ell.clamp_min(1e-300) * eff_lr
+                        else:
+                            t1, t2 = ai.T @ ai, bi.T @ bi
+                            bnd = self._norm_lb(
+                                t1 + t2, self.age, sub_dim, precond_update_power_iterations, True, 17 + i * 31
+                            )
+                            ell = torch.maximum(bnd, lb + (bnd - lb) * (1.0 - lower_bound_beta))
+                            self.lbs[i] = ell
+                            self.qs[i] = q - (t1 - t2).triu() @ q / ell.clamp_min(1e-300) * eff_lr
+                else:
+                    pg = h
+                    for i, q in enumerate(self.qs):
+                        if q.ndim == 1:
+                            sh = [1] * ndim
+                            sh[i] = -1
+                            pg = pg * (q if direct_p else q.square()).view(sh)
+                        else:
+                            mat = q if direct_p else q.T @ q
+                            mv = pg.movedim(i, -1)
+                            pg = (mv @ mat).movedim(-1, i)
+                    for i, q in enumerate(self.qs):
+                        fi = pg.movedim(i, -1).reshape(-1, q.shape[-1])
+                        target = total / q.shape[-1]
+                        lb = self.lbs[i]
+                        if q.ndim == 1:
+                            cov = fi.square().sum(0)
+                            ell = torch.maximum(
+                                cov.max() + target, lb + (cov.max() + target - lb) * (1.0 - lower_bound_beta)
+                            )
+                            self.lbs[i] = ell
+                            st_s = eff_lr / ell.clamp_min(1e-300)
+                            if geometry == "quad":
+                                gn = 1.0 - 0.5 * st_s * (cov - target)
+                                self.qs[i] = q * gn * gn
+                            elif geometry == "quad4p":
+                                gn = 1.0 - st_s * (cov - target)
+                                self.qs[i] = q * gn * gn
+                            else:
+                                self.qs[i] = q * (1.0 - st_s * (cov - target))
+                        else:
+                            cov = fi.T @ fi
+                            bnd = self._norm_lb(
+                                cov, self.age, sub_dim, precond_update_power_iterations, True, 17 + i * 31
+                            )
+                            ell = torch.maximum(bnd + target, lb + (bnd + target - lb) * (1.0 - lower_bound_beta))
+                            self.lbs[i] = ell
+                            st_s = eff_lr / ell.clamp_min(1e-300)
+                            if geometry == "qeq":
+                                self.qs[i] = q - st_s * (q @ cov - q * target)
+                            elif geometry == "quad":
+                                p = q - 0.5 * st_s * (cov @ q - target * q)
+                                p = p - 0.5 * st_s * (p @ cov - p * target)
+                                self.qs[i] = 0.5 * (p + p.T)
+                            elif geometry == "quad4p":
+                                p = q - st_s * (cov @ q - target * q)
+                                p = p - st_s * (p @ cov - p * target)
+                                self.qs[i] = 0.5 * (p + p.T)
+                            else:
+                                qn = q - st_s * (cov @ q - target * q)
+                                r = (qn.T - qn).contiguous()
+                                b_r = self._norm_lb(
+                                    r, self.age, sub_dim, precond_update_power_iterations, False, 101 + i * 31
+                                )
+                                r = r / (b_r + torch.finfo(torch.float64).smallest_normal)
+                                rq = r @ qn
+                                rrq = r @ rq
+                                c1, c2 = rq.diagonal().sum(), rrq.diagonal().sum()
+                                a = (
+                                    (-c1 / c2).clamp(0.0, procrustes_max_step)
+                                    if c2 < 0
+                                    else torch.tensor(procrustes_max_step, dtype=torch.float64, device=q.device)
+                                )
+                                self.qs[i] = qn + a * (rq + 0.5 * a * rrq)
+        out = u
+        if g.ndim < 2:
+            out = out * (self.qs[0] if direct_p else self.qs[0].square())
+        else:
+            for i, q in enumerate(self.qs):
+                if q.ndim == 1:
+                    sh = [1] * g.ndim
+                    sh[i] = -1
+                    out = out * (q if direct_p else q.square()).view(sh)
+                else:
+                    mat = q if direct_p else q.T @ q
+                    mv = out.movedim(i, -1)
+                    out = (mv @ mat).movedim(-1, i)
+            if adjust_lr == "muon":
+                out = out * (math.prod(g.shape[1:]) ** -0.5)
+        self.param = self.param * (1.0 - lr * weight_decay) - lr * out
+
+    def state_map(self):
+        return {f"q{i}": q for i, q in enumerate(self.qs)} if self.qs is not None else {}
+
+
+class PSGDQuadReference(PSGDNS4Reference):
+    def step(self, grad, **kwargs):
+        kwargs.setdefault("geometry", "quad")
+        super().step(grad, **kwargs)
+
+
+class ADanaReference:
+    """Independent fp64 oracle for ADana / Dana-MK4 (mlexpos/adana src/optim/adana.py)."""
+
+    @classmethod
+    def from_param(cls, param, index=0):
+        return cls(param)
+
+    def __init__(self, param):
+        self.param = param.detach().double().clone()
+        self.exp_avg = torch.zeros_like(self.param)
+        self.exp_avg_sq = torch.zeros_like(self.param)
+        self.age = 0
+        self.max_lr = None
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        delta=8.0,
+        kappa=1.0,
+        eps=1e-8,
+        weight_decay=0.0,
+        clipsnr=None,
+        wd_decaying=False,
+        wd_ts=1.0,
+        gamma_3_factor=1.0,
+        max_lr=None,
+        cautious_weight_decay=False,
+        **_,
+    ):
+        if grad is None:
+            return
+        g = grad.detach().double()
+        if self.max_lr is None:
+            self.max_lr = float(lr if max_lr is None else max_lr)
+        eff_max_lr = float(max_lr if max_lr is not None else self.max_lr)
+        self.age += 1
+        t = float(self.age)
+        alpha = delta / (delta + t)
+        self.exp_avg = (1.0 - alpha) * self.exp_avg + alpha * g
+        self.exp_avg_sq = (1.0 - alpha) * self.exp_avg_sq + alpha * g * g
+        sqrt_v_eps = self.exp_avg_sq.sqrt() + eps
+        norm_term = 1.0 / sqrt_v_eps
+        m_norm_term = self.exp_avg.abs() * norm_term
+        alpha_factor = ((1.0 + t) ** (1.0 - kappa)) * m_norm_term
+        if clipsnr is not None:
+            alpha_factor = alpha_factor.clamp(max=clipsnr)
+        g3 = gamma_3_factor * (self.exp_avg.sign() * alpha_factor + self.exp_avg * norm_term)
+        g2 = g * norm_term
+        upd = g2 + g3
+        p_new = self.param - lr * upd
+        wd_rate = weight_decay / (1.0 + t / wd_ts) if wd_decaying else weight_decay
+        wd_eff = wd_rate * (lr / eff_max_lr)
+        if cautious_weight_decay:
+            mask = (upd * p_new >= 0).double()
+            p_new = p_new * (1.0 - wd_eff * mask)
+        else:
+            p_new = p_new * (1.0 - wd_eff)
+        self.param = p_new
+
+
+class DanaStarMK4Reference:
+    """Independent fp64 oracle for Dana-Star / Dana-Star-MK4 (mlexpos/adana src/optim/dana_star_mk4.py)."""
+
+    @classmethod
+    def from_param(cls, param, index=0):
+        return cls(param)
+
+    def __init__(self, param):
+        self.param = param.detach().double().clone()
+        self.exp_avg = torch.zeros_like(self.param)
+        self.exp_avg_sq = torch.zeros_like(self.param)
+        self.tau = torch.zeros_like(self.param)
+        self.age = 0
+        self.max_lr = None
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        delta=8.0,
+        kappa=1.0,
+        eps=1e-8,
+        weight_decay=0.0,
+        clipsnr=1.0,
+        wd_decaying=False,
+        wd_ts=1.0,
+        gamma_3_factor=1.0,
+        max_lr=None,
+        cautious_weight_decay=False,
+        **_,
+    ):
+        if grad is None:
+            return
+        g = grad.detach().double()
+        if self.max_lr is None:
+            self.max_lr = float(lr if max_lr is None else max_lr)
+        eff_max_lr = float(max_lr if max_lr is not None else self.max_lr)
+        self.age += 1
+        t = float(self.age)
+        alpha = delta / (delta + t)
+        self.exp_avg = (1.0 - alpha) * self.exp_avg + alpha * g
+        self.exp_avg_sq = (1.0 - alpha) * self.exp_avg_sq + alpha * g * g
+        sqrt_v_eps = self.exp_avg_sq.sqrt() + eps
+        abs_g = g.abs()
+        tau_upd = abs_g / (abs_g + sqrt_v_eps).clamp_min(torch.finfo(torch.float64).tiny)
+        self.tau = (1.0 - alpha) * self.tau + alpha * tau_upd
+        clipped_tau = self.tau.clamp(max=0.5)
+        p_est = clipped_tau / (1.0 - clipped_tau)
+        tau_reg = torch.maximum(p_est, torch.full_like(p_est, 1.0 / (1.0 + t)))
+        effective_time = (self.tau * t).clamp_min(1.0)
+        norm_term = tau_reg.sqrt() / sqrt_v_eps
+        m_norm_term = self.exp_avg.abs() * norm_term
+        mfac = m_norm_term / tau_reg
+        alpha_factor = (effective_time ** (1.0 - kappa)) * mfac
+        if clipsnr is not None:
+            alpha_factor = alpha_factor.clamp(max=clipsnr)
+        g3 = gamma_3_factor * self.exp_avg.sign() * (tau_reg * alpha_factor + m_norm_term)
+        g2 = g * norm_term
+        upd = g2 + g3
+        p_new = self.param - lr * upd
+        wd_rate = weight_decay / (1.0 + t / wd_ts) if wd_decaying else weight_decay
+        wd_eff = wd_rate * (lr / eff_max_lr)
+        if cautious_weight_decay:
+            mask = (upd * p_new >= 0).double()
+            p_new = p_new * (1.0 - wd_eff * mask)
+        else:
+            p_new = p_new * (1.0 - wd_eff)
+        self.param = p_new
+
+
+class AdanReference:
+    """Independent fp64 oracle for Adan (sail-sg/Adan adan.py, arXiv:2208.06677)."""
+
+    @classmethod
+    def from_param(cls, param, index=0):
+        return cls(param)
+
+    def __init__(self, param):
+        self.param = param.detach().double().clone()
+        self.exp_avg = torch.zeros_like(self.param)
+        self.exp_avg_diff = torch.zeros_like(self.param)
+        self.exp_avg_sq = torch.zeros_like(self.param)
+        self.prev_grad = torch.zeros_like(self.param)
+        self.age = 0
+
+    def step(self, grad, *, lr, betas=(0.98, 0.92, 0.99), eps=1e-8, weight_decay=0.0, no_prox=False, **_):
+        if grad is None:
+            return
+        g = grad.detach().double()
+        b1, b2, b3 = betas
+        self.age += 1
+        diff = torch.zeros_like(g) if self.age == 1 else g - self.prev_grad
+        self.exp_avg = b1 * self.exp_avg + (1.0 - b1) * g
+        self.exp_avg_diff = b2 * self.exp_avg_diff + (1.0 - b2) * diff
+        n_in = g + b2 * diff
+        self.exp_avg_sq = b3 * self.exp_avg_sq + (1.0 - b3) * n_in * n_in
+        self.prev_grad = g.clone()
+        bc1 = 1.0 - b1**self.age
+        bc2 = 1.0 - b2**self.age
+        bc3_sqrt = (1.0 - b3**self.age) ** 0.5
+        denom = self.exp_avg_sq.sqrt() / bc3_sqrt + eps
+        upd = (self.exp_avg / bc1 + b2 * self.exp_avg_diff / bc2) / denom
+        if no_prox:
+            self.param = self.param * (1.0 - lr * weight_decay) - lr * upd
+        else:
+            self.param = (self.param - lr * upd) / (1.0 + lr * weight_decay)
+
+
+class SinkGDVectorReference(HB3AdamReference):
+    def step(self, grad, *, num_steps=5, **kwargs):
+        super().step(grad, **kwargs)
+
+
+class SinkGDReference:
+    """Independent fp64 oracle for stateless SinkGD (arXiv:2502.06742)."""
+
+    @classmethod
+    def from_param(cls, param, index=0):
+        return cls(param)
+
+    def __init__(self, param):
+        self.param = param.detach().double().clone()
+        self.age = 0
+
+    def step(self, grad, *, lr, num_steps=5, eps=1e-8, weight_decay=0.0, **_):
+        if grad is None:
+            return
+        g = grad.detach().double()
+        self.age += 1
+        x = g.reshape(g.shape[0], -1)
+        for k in range(num_steps):
+            dim = -1 if k % 2 == 0 else -2
+            denom = x.norm(dim=dim, keepdim=True) + eps
+            x = x / denom
+        upd = (x * (x.shape[-1] ** 0.5)).view_as(g)
+        self.param = self.param * (1.0 - lr * weight_decay) - lr * upd
+
+
+class APOLLOVectorReference(HB3AdamReference):
+    def step(self, grad, *, rank=128, update_proj_gap=200, scale=1.0, scale_type="channel", disable_nl=False, **kwargs):
+        super().step(grad, **kwargs)
+
+
+class APOLLOReference:
+    """Independent fp64 oracle for APOLLO / APOLLO-Mini (zhuhanqing/APOLLO, arXiv:2412.05270)."""
+
+    @classmethod
+    def from_param(cls, param, index=0):
+        return cls(param)
+
+    def __init__(self, param):
+        self.param = param.detach().double().clone()
+        self.exp_avg = None
+        self.exp_avg_sq = None
+        self.prev_norm = None
+        self.age = 0
+
+    def step(
+        self,
+        grad,
+        *,
+        lr,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=0.0,
+        rank=128,
+        update_proj_gap=200,
+        scale=1.0,
+        scale_type="channel",
+        disable_nl=False,
+        **_,
+    ):
+        if grad is None:
+            return
+        g = grad.detach().double()
+        self.age += 1
+        mat = g.reshape(g.shape[0], -1)
+        rows, cols = mat.shape
+        r = min(int(rank), rows, cols)
+        right = rows >= cols
+        epoch = (self.age - 1) // int(update_proj_gap)
+        proj_shape = (r, cols) if right else (rows, r)
+        proj = _oracle_hash_normal(torch.empty(proj_shape, dtype=torch.float64, device=g.device), epoch, offset=19) * (
+            r**-0.5
+        )
+        g_low = (mat @ proj.T) if right else (proj.T @ mat)
+        norm_dim = -1 if right else -2
+        if self.exp_avg is None:
+            self.exp_avg = torch.zeros_like(g_low)
+            self.exp_avg_sq = torch.zeros_like(g_low)
+        b1, b2 = betas
+        self.exp_avg = b1 * self.exp_avg + (1.0 - b1) * g_low
+        self.exp_avg_sq = b2 * self.exp_avg_sq + (1.0 - b2) * g_low * g_low
+        bc1 = 1.0 - b1**self.age
+        bc2 = 1.0 - b2**self.age
+        norm_grad = (self.exp_avg / bc1) / (self.exp_avg_sq.sqrt() / (bc2**0.5) + eps)
+        if scale_type == "channel":
+            factor = norm_grad.norm(dim=norm_dim, keepdim=True) / (g_low.norm(dim=norm_dim, keepdim=True) + 1e-8)
+        else:
+            factor = norm_grad.norm() / (g_low.norm() + 1e-8)
+        scaled = mat * factor
+        if not disable_nl:
+            sn = scaled.norm()
+            if self.prev_norm is not None:
+                limiter = max((sn / (self.prev_norm + 1e-8)).item(), 1.01) / 1.01
+                scaled = scaled / limiter
+                self.prev_norm = sn / limiter
+            else:
+                self.prev_norm = sn
+        upd = (scaled * (scale**0.5)).view_as(g)
+        self.param = self.param * (1.0 - lr * weight_decay) - lr * upd
+
+
+class MuonHReference(Reference):
+    """Independent fp64 oracle for MuonH (arXiv:2606.16899): nesterov EMA + Newton-Schulz + Hyperball."""
+
+    keys = ("exp_avg",)
+
+    def __init__(self, param):
+        super().__init__(param)
+        self.init_norm = self.param.norm()
+
+    def step(self, grad, *, lr, betas=(0.95, 0.99), eps=1e-8, weight_decay=0.0, count=None):
+        if grad is None:
+            return
+        self.age += 1
+        g = grad.detach().double()
+        self.exp_avg = self.exp_avg * betas[0] + g * (1.0 - betas[0])
+        flat = (g + self.exp_avg).flatten(1)
+        u = (_oracle_newton_schulz(flat) * max(1.0, flat.shape[0] / flat.shape[1]) ** 0.5).view_as(self.param)
+        u = u + self.param * weight_decay
+        u = u / u.norm().clamp_min(1e-12)
+        p = self.param - lr * self.init_norm * u
+        self.param = p * (self.init_norm / p.norm().clamp_min(1e-12))
+
+
+class ManoReference(Reference):
+    """Independent fp64 oracle for Mano (xie-lab-ml/Mano, arXiv:2601.23000)."""
+
+    keys = ("momentum",)
+
+    def step(self, grad, *, lr, betas=(0.95, 0.95), eps=1e-8, weight_decay=0.1, nesterov=False, count=None):
+        if grad is None:
+            return
+        self.age += 1
+        step_idx = self.age if count is None else count
+        dim = (step_idx - 1) % 2
+        g = grad.detach().double()
+        self.momentum = self.momentum * betas[0] + g
+        m = (g + self.momentum * betas[0]) if nesterov else self.momentum
+        pf, mf = self.param.flatten(1), m.flatten(1)
+        p_unit = pf / pf.norm(dim=dim, keepdim=True).clamp_min(eps)
+        tangent = mf - (mf * p_unit).sum(dim=dim, keepdim=True) * p_unit
+        u = tangent / tangent.norm(dim=dim, keepdim=True).clamp_min(eps)
+        upd = (u * (0.2 * math.sqrt(mf.shape[dim]))).view_as(self.param)
+        self.param = self.param * (1.0 - lr * weight_decay) - lr * upd

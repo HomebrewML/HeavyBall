@@ -26,6 +26,14 @@ each at its pin into this directory; nothing here ships in a release.
 | `schedule_free` | https://github.com/facebookresearch/schedule_free | 70785b5 | Apache 2.0 |
 | `SOAP` | https://github.com/nikhilvyas/SOAP | a1e5535 | MIT |
 | `Muon` | https://github.com/KellerJordan/Muon | f98f1ca | MIT |
+| `splus` | https://github.com/kvfrans/splus | d96bd16 | MIT |
+| `Sophia` | https://github.com/Liuhong99/Sophia | a7e1572 | MIT |
+| `online-kl-shampoo-release` | https://github.com/tilde-research/online-kl-shampoo-release | efe2bec | Apache 2.0 |
+| `dion` | https://github.com/microsoft/dion | e730c60 | MIT |
+| `adana` | https://github.com/mlexpos/adana, `src/optim/{adana,dana_star_mk4}.py` | 3eef26f | Apache 2.0 |
+| `adan` | https://github.com/sail-sg/Adan, `adan.py` | 2c65bea | Apache 2.0 |
+| `apollo` | https://github.com/zhuhanqing/APOLLO, `apollo_torch/apollo.py` | 830f764 | CC BY-NC 4.0 |
+| `mano` | https://github.com/xie-lab-ml/Mano-Restriking-Manifold-Optimization-for-LLM-Training, `mano.py` | b78b952 | Apache 2.0 |
 
 `heavyball/tests/oracles.py` contains independent fp64 mathematical oracles sharing zero code with
 `heavyball/`. `test_reference.py` runs HeavyBall 3.2.0 itself, `test_basis.py` runs `origin/main`'s

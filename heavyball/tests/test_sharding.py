@@ -1,4 +1,5 @@
-"""World-4 gate for heavyball.sharding: HSDP 2x2, FSDP 4, replication, empty owners, mixed dtypes, and AllGatherExchange."""
+"""World-4 gate for heavyball.sharding: HSDP 2x2, FSDP 4, replication, empty owners, mixed dtypes,
+AllGatherExchange, sub-mesh FSDP2 (PP/EP), TP Shard(1), 2D (Shard(0), Shard(1)), and deterministic SR."""
 
 import os
 import sys
@@ -6,13 +7,14 @@ import time
 
 import torch
 import torch.distributed as dist
+from torch._dynamo.utils import counters
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 import heavyball
 from heavyball.optimizer import compile_step
-from heavyball.sharding import AllGatherExchange, Exchange, layout, owners
+from heavyball.sharding import AllGatherExchange, Exchange, ShardExchange, WorldExchange, layout, owners
 
 SHAPES = [(5, 3), (8, 4), (7, 7), (2, 9), (1, 6)]
 RESULTS = []
@@ -113,6 +115,286 @@ def setting(name, mesh_shape, shapes=SHAPES, dtypes=None, use_all_gather=False):
     check(f"{name} compiled fullgraph", ok)
 
 
+def hsdp_deterministic_rounding():
+    """Verify HSDP 2x2 replicas stay bit-identical under bfloat16 and bfloat16+8 with divergent per-rank RNG."""
+    mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("replicate", "shard"))
+    rep_group = mesh.get_group("replicate")
+    for label, cls, storage in (
+        ("AdamW_bf16", heavyball.AdamW, "bfloat16"),
+        ("AdamW_bf16ecc", heavyball.AdamW, "bfloat16+8"),
+        ("MuonAdamW_bf16ecc", heavyball.MuonAdamW, "bfloat16+8"),
+        ("SPlus_bf16ecc", heavyball.SPlus, "bfloat16+8"),
+    ):
+        torch.manual_seed(0)
+        net = torch.nn.Sequential(
+            torch.nn.Linear(16, 16, bias=True, device="cuda", dtype=torch.bfloat16),
+            torch.nn.Linear(16, 16, bias=True, device="cuda", dtype=torch.bfloat16),
+        )
+        for layer in net:
+            fully_shard(layer, mesh=mesh)
+        opt = cls(net.parameters(), lr=0.05, storage_dtype=storage)
+        # Deliberately diverge per-rank global PyTorch RNG before stepping.
+        torch.manual_seed(1000 + dist.get_rank() * 97)
+        for step in range(4):
+            # Identical input across replicas so gradients match; only stochastic rounding could drift replicas.
+            gen = torch.Generator(device="cuda").manual_seed(50 + step)
+            x = torch.randn(4, 16, generator=gen, device="cuda", dtype=torch.bfloat16)
+            net(x).float().square().sum().backward()
+            opt.step()
+            opt.zero_grad()
+        # Compare full gathered parameters across replicate group: must be bit-identical (0 ULP drift).
+        bit_exact = True
+        for p in net.parameters():
+            mine = p.full_tensor() if isinstance(p, DTensor) else p.detach()
+            peers = [torch.empty_like(mine) for _ in range(dist.get_world_size(rep_group))]
+            dist.all_gather(peers, mine, group=rep_group)
+            bit_exact = bit_exact and all(torch.equal(peers[0], t) for t in peers[1:])
+        check(f"hsdp2x2 deterministic rounding {label} zero replica drift", bit_exact)
+
+
+def submesh_pp_fsdp():
+    """Verify 1D FSDP2 sub-meshes inside a 2D (pp=2, dp=2) mesh: stage 0 on [0,1], stage 1 on [2,3]."""
+    mesh_2d = init_device_mesh("cuda", (2, 2), mesh_dim_names=("pp", "dp"))
+    dp_sub = mesh_2d["dp"]
+    rank = dist.get_rank()
+    stage = rank // 2
+    sub_members = (0, 1) if stage == 0 else (2, 3)
+
+    # 1. Exchange / ShardExchange / WorldExchange / AllGatherExchange strictly on the 2-rank sub-mesh.
+    torch.manual_seed(10 + stage)
+    shapes = [(5, 4), (7, 3), (3, 6)]
+    model = Leaves(shapes).cuda()
+    fully_shard(model, mesh=dp_sub)
+    torch.manual_seed(20 + stage)
+    (model() * torch.randn(len(shapes), device="cuda")).sum().backward()
+    params = list(model.parameters())
+    layouts = [layout(p) for p in params]
+    grads = [local(p.grad) for p in params]
+    gdtypes = [g.dtype for g in grads]
+    fulls = [p.grad.full_tensor() for p in params]
+    sub_owners = [sub_members[i % len(sub_members)] for i in range(len(params))]
+    ex_ok = True
+    for ex in (
+        ShardExchange(layouts, sub_owners),
+        WorldExchange(layouts, sub_owners),
+        AllGatherExchange(layouts),
+    ):
+
+        def _run(gs, _ex=ex):
+            got = _ex.gather(gs, gdtypes)
+            return _ex.scatter([None if g is None else 2 * g + 1 for g in got], gs, gdtypes)
+
+        compiled = compile_step(_run, combo=True)
+        out = compiled(grads)
+        ex_ok &= all(torch.equal(o, (2 * f + 1)[lay.local_slice]) for o, lay, f in zip(out, layouts, fulls))
+    check("submesh_pp_fsdp ShardExchange/WorldExchange/AllGatherExchange compiled", ex_ok)
+
+    # 2. Optimizers (AdamW, SOAP, MuonAdamW, SPlus) on each independent 2-rank sub-mesh match single-GPU.
+    opt_ok = True
+    for cls, kw in (
+        (heavyball.AdamW, dict(lr=0.05, eps=1e-6)),
+        (heavyball.SOAP, dict(lr=0.05, eps=1e-6, precondition_frequency=2)),
+        (heavyball.MuonAdamW, dict(lr=0.05, eps=1e-6)),
+        (heavyball.SPlus, dict(lr=0.05, inverse_every=2)),
+    ):
+        torch.manual_seed(30 + stage)
+        net = torch.nn.Sequential(
+            torch.nn.Linear(6, 5, device="cuda", dtype=torch.float64),
+            torch.nn.Tanh(),
+            torch.nn.Linear(5, 4, device="cuda", dtype=torch.float64),
+        )
+        ref = torch.nn.Sequential(
+            torch.nn.Linear(6, 5, device="cuda", dtype=torch.float64),
+            torch.nn.Tanh(),
+            torch.nn.Linear(5, 4, device="cuda", dtype=torch.float64),
+        )
+        ref.load_state_dict(net.state_dict())
+        fully_shard(net, mesh=dp_sub)
+        opt = cls(net.parameters(), **kw)
+        ref_opt = cls(ref.parameters(), cross_layer_sharding=False, **kw)
+        # Verify all owners stay inside this rank's 2-rank sub-mesh!
+        opt_ok &= all(o in sub_members for o in opt._owners.values())
+        for step_i in range(3):
+            torch.manual_seed(40 + stage * 10 + step_i)
+            x = torch.randn(4, 6, device="cuda", dtype=torch.float64)
+            net(x).square().sum().backward()
+            ref(x).square().sum().backward()
+            opt.step()
+            ref_opt.step()
+            opt.zero_grad()
+            ref_opt.zero_grad()
+        opt_ok &= all(
+            torch.allclose(p.full_tensor(), q, rtol=1e-9, atol=1e-9) for p, q in zip(net.parameters(), ref.parameters())
+        )
+    check("submesh_pp_fsdp AdamW/SOAP/MuonAdamW/SPlus match single-GPU inside [0,1] and [2,3]", opt_ok)
+
+    # 3. TrueGrad and global SNAT strictly scoped to each 2-rank sub-mesh (different batch sizes per stage!).
+    torch.manual_seed(50 + stage)
+    m_sub = torch.nn.Sequential(
+        torch.nn.Linear(6, 5, device="cuda", dtype=torch.float64),
+        torch.nn.Linear(5, 4, device="cuda", dtype=torch.float64),
+    )
+    m_ref = torch.nn.Sequential(
+        torch.nn.Linear(6, 5, device="cuda", dtype=torch.float64),
+        torch.nn.Linear(5, 4, device="cuda", dtype=torch.float64),
+    )
+    m_ref.load_state_dict(m_sub.state_dict())
+    fully_shard(m_sub, mesh=dp_sub)
+    # Two ranks inside this stage get different inputs; ref gets concatenated stage batch.
+    torch.manual_seed(60 + stage)
+    x0 = torch.randn(2 + stage, 6, device="cuda", dtype=torch.float64)
+    x1 = torch.randn(3 + stage, 6, device="cuda", dtype=torch.float64)
+    x_local = x0 if rank == sub_members[0] else x1
+    x_cat = torch.cat([x0, x1], dim=0)
+    h_sub = heavyball.observe(m_sub, truegrad=True, snat=0.1, distributed="global", loss_reduction="mean")
+    (m_sub(x_local).square().sum() / x_local.shape[0]).backward()
+    h_sub.remove()
+    # Compute independent per-sample vmap(grad) oracle on x_cat strictly locally (no collectives).
+    from torch.func import functional_call, grad as func_grad, vmap
+
+    def _one(params, xi):
+        return functional_call(m_ref, params, (xi.unsqueeze(0),)).square().sum() / x_cat.shape[0]
+
+    psg_ref = vmap(func_grad(_one), in_dims=(None, 0))(dict(m_ref.named_parameters()), x_cat)
+    stat_ok = True
+    for pname, p_sub in m_sub.named_parameters():
+        gs = psg_ref[pname]
+        flat = gs.flatten(1)
+        gram = flat @ flat.T
+        s = flat.shape[0]
+        reg = gram + (0.1 * gram.trace() / s) * torch.eye(s, dtype=flat.dtype, device=flat.device)
+        alpha = torch.linalg.solve(reg, torch.ones(s, dtype=flat.dtype, device=flat.device))
+        exp_snat = (gs * alpha.view(s, *(1,) * (gs.ndim - 1))).sum(0)
+        exp_tg = gs.square().sum(0)
+        stat_ok &= torch.allclose(p_sub.sum_grad_squared.full_tensor(), exp_tg, rtol=1e-9, atol=1e-9)
+        stat_ok &= torch.allclose(p_sub.snat.full_tensor(), exp_snat, rtol=1e-9, atol=1e-9)
+    check("submesh_pp_fsdp TrueGrad + global SNAT scoped to 2-rank sub-mesh", stat_ok)
+
+
+def tp_and_2d_sharding():
+    """Verify native TP Shard(1) and 2D (Shard(0), Shard(1)) placements across exchanges, optimizers,
+    SAM normalizers, constraints, master_weights, and deterministic bit-exact SR."""
+    mesh_1d = init_device_mesh("cuda", (4,), mesh_dim_names=("tp",))
+    mesh_2d = init_device_mesh("cuda", (2, 2), mesh_dim_names=("fsdp", "tp"))
+    rank = dist.get_rank()
+
+    for label, mesh, placements, shapes in (
+        ("tp_shard1", mesh_1d, (Shard(1),), [(5, 7), (4, 5), (3, 1)]),
+        ("2d_fsdp_tp", mesh_2d, (Shard(0), Shard(1)), [(5, 7), (3, 5), (4, 4)]),
+    ):
+        # 1. Exchange / ShardExchange / AllGatherExchange with uneven & empty shards.
+        torch.manual_seed(70)
+        full_tensors = [torch.randn(s, device="cuda", dtype=torch.float64) for s in shapes]
+        dts = [distribute_tensor(t.clone(), mesh, placements) for t in full_tensors]
+        layouts = [layout(dt) for dt in dts]
+        locals_ = [dt.to_local() for dt in dts]
+        dtypes = [t.dtype for t in locals_]
+        assigned = owners([t.numel() for t in full_tensors], dist.get_world_size())
+        ex_ok = True
+        for ex in (ShardExchange(layouts, assigned), WorldExchange(layouts, assigned), AllGatherExchange(layouts)):
+
+            def _fn(ls, _ex=ex, _dt=dtypes):
+                got = _ex.gather(ls, _dt)
+                return _ex.scatter([None if g is None else 2 * g + 1 for g in got], ls, _dt)
+
+            compiled = compile_step(_fn, combo=True)
+            out = compiled(locals_)
+            ex_ok &= all(torch.equal(o, (2 * f + 1)[lay.local_slice]) for o, lay, f in zip(out, layouts, full_tensors))
+        check(f"{label} ShardExchange/WorldExchange/AllGatherExchange compiled", ex_ok)
+
+        # 2. Optimizers + constraints + master_weights match single-GPU exactly with 0 graph breaks.
+        opt_ok = True
+        for opt_label, cls, kw, dtype in (
+            ("AdamW", heavyball.AdamW, dict(lr=0.05, eps=1e-6), torch.float64),
+            (
+                "AdamW_mw",
+                heavyball.AdamW,
+                dict(lr=0.05, eps=1e-5, storage_dtype="bfloat16+8", master_weights=True),
+                torch.bfloat16,
+            ),
+            ("SOAP", heavyball.SOAP, dict(lr=0.05, eps=1e-6, precondition_frequency=2), torch.float64),
+            ("MuonAdamW", heavyball.MuonAdamW, dict(lr=0.05, eps=1e-6), torch.float64),
+            ("SPlus", heavyball.SPlus, dict(lr=0.05, inverse_every=2), torch.float64),
+            ("Oblique", heavyball.Oblique, dict(lr=0.05), torch.float64),
+            ("row_ball", heavyball.AdamW, dict(lr=0.2, eps=1e-6, post=(heavyball.row_ball(1.5),)), torch.float64),
+        ):
+            torch.manual_seed(80)
+            w0s = [torch.randn(s, device="cuda", dtype=dtype) * 0.5 for s in [(6, 8), (5, 7)]]
+            ps_dist = [torch.nn.Parameter(distribute_tensor(w.clone(), mesh, placements)) for w in w0s]
+            ps_ref = [torch.nn.Parameter(w.clone()) for w in w0s]
+            opt_d = cls(ps_dist, **kw)
+            opt_r = cls(ps_ref, cross_layer_sharding=False, **kw)
+            counters.clear()
+            for step_i in range(3):
+                torch.manual_seed(90 + step_i)
+                gs = [torch.randn(w.shape, device="cuda", dtype=dtype) * 0.2 for w in w0s]
+                for pd, pr, g in zip(ps_dist, ps_ref, gs):
+                    pd.grad = distribute_tensor(g.clone(), mesh, placements)
+                    pr.grad = g.clone()
+                opt_d.step()
+                opt_r.step()
+            breaks = len(counters["graph_break"])
+            tol = 1e-9 if dtype is torch.float64 else 1e-2
+            ok_one = breaks == 0 and all(
+                torch.allclose(pd.full_tensor().float(), pr.float(), rtol=tol, atol=tol)
+                for pd, pr in zip(ps_dist, ps_ref)
+            )
+            if not ok_one and rank == 0:
+                print(f"  MISMATCH {label}/{opt_label} breaks={breaks}", flush=True)
+            opt_ok &= ok_one
+        check(f"{label} AdamW/master_weights/SOAP/MuonAdamW/SPlus/Oblique/row_ball match single (0 breaks)", opt_ok)
+
+        # 3. SAM normalizers ("global", "leaf", "rms") on Shard(1) / 2D match single-GPU.
+        sam_ok = True
+        for norm in ("global", "leaf", "rms"):
+            torch.manual_seed(110)
+            w0 = torch.randn(6, 8, device="cuda", dtype=torch.float64)
+            p_d = torch.nn.Parameter(distribute_tensor(w0.clone(), mesh, placements))
+            p_r = torch.nn.Parameter(w0.clone())
+            s_d = heavyball.SAM(heavyball.AdamW([p_d], lr=0.05, eps=1e-6), ball=0.05, normalizer=norm)
+            s_r = heavyball.SAM(
+                heavyball.AdamW([p_r], lr=0.05, eps=1e-6, cross_layer_sharding=False), ball=0.05, normalizer=norm
+            )
+            target = torch.randn(6, 8, device="cuda", dtype=torch.float64)
+            target_d = distribute_tensor(target.clone(), mesh, placements)
+
+            def _cd(_s=s_d, _p=p_d, _t=target_d):
+                _s.zero_grad()
+                loss = (_p - _t).square().sum().full_tensor()
+                loss.backward()
+                return loss
+
+            def _cr(_s=s_r, _p=p_r, _t=target):
+                _s.zero_grad()
+                loss = (_p - _t).square().sum()
+                loss.backward()
+                return loss
+
+            s_d.step(_cd)
+            s_r.step(_cr)
+            sam_ok &= torch.allclose(p_d.full_tensor(), p_r, rtol=1e-9, atol=1e-9)
+        check(f"{label} SAM normalizer=global|leaf|rms matches single-GPU", sam_ok)
+
+        # 4. Deterministic SR bit-identity vs single-GPU under divergent per-rank RNG (verifies box_spec!).
+        sr_ok = True
+        for storage, dt in (("bfloat16", torch.bfloat16), ("float16", torch.float16)):
+            torch.manual_seed(120)
+            w0 = torch.randn(7, 9, device="cuda", dtype=dt)
+            g0 = torch.randn(7, 9, device="cuda", dtype=dt) * 0.1
+            p_d = torch.nn.Parameter(distribute_tensor(w0.clone(), mesh, placements))
+            p_d.grad = distribute_tensor(g0.clone(), mesh, placements)
+            p_r = torch.nn.Parameter(w0.clone())
+            p_r.grad = g0.clone()
+            opt_d = heavyball.AdamW([p_d], lr=0.05, storage_dtype=storage)
+            opt_r = heavyball.AdamW([p_r], lr=0.05, storage_dtype=storage, cross_layer_sharding=False)
+            torch.manual_seed(500 + rank * 73)
+            opt_d.step()
+            torch.manual_seed(999)
+            opt_r.step()
+            sr_ok &= torch.equal(p_d.full_tensor(), p_r)
+        check(f"{label} deterministic SR (bfloat16 & float16) bit-identical to single-GPU", sr_ok)
+
+
 def main():
     started = time.monotonic()
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -131,6 +413,11 @@ def main():
     # AllGatherExchange (cross_layer_sharding=False) under uneven/empty shards.
     setting("all_gather_fsdp4", (4,), use_all_gather=True)
     setting("all_gather_hsdp2x2", (2, 2), use_all_gather=True)
+    # Counter-hashed stochastic rounding stays bit-identical across HSDP replicas under divergent RNG.
+    hsdp_deterministic_rounding()
+    # Native PyTorch sub-mesh FSDP2 (PP/EP) and TP Shard(1) / 2D (Shard(0), Shard(1)) sharding.
+    submesh_pp_fsdp()
+    tp_and_2d_sharding()
     dist.barrier()
     if dist.get_rank() == 0:
         print(
