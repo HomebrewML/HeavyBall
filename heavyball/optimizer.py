@@ -17,14 +17,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import torch
 from torch import Tensor
 from torch.distributed._functional_collectives import all_reduce
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
 
-from .sharding import AllGatherExchange, Exchange, ShardExchange, layout, rank, world
+from .sharding import AllGatherExchange, Exchange, ShardExchange, WorldExchange, layout, rank, world
 
 MODE = "max-autotune-no-cudagraphs"
 # Equivalent to MODE ("max-autotune-no-cudagraphs") so combo-kernel options can be merged.
@@ -42,18 +42,48 @@ COMBO = {
     "combo_kernel_allow_mixed_sizes": 2,
     "combo_kernel_max_distance": -1,
 }
-# State storage by name: the parameter's own wide dtype, or bf16, or bf16 with eight more bits of each
-# fp32 word kept in an int8 beside it (three bytes a value, fifteen fraction bits).
-STORAGE = {"float32": None, "bfloat16": torch.bfloat16, "bfloat16+8": torch.bfloat16}
-CORRECTION = {"bfloat16+8": torch.int8}
+# State storage by name: the parameter's own wide dtype, narrow fp16/bf16 with deterministic stochastic
+# rounding, or bf16 with 8 (int8, 15 fraction bits) or 16 (int16, lossless fp32) lower bits stored beside it.
+STORAGE: dict[str, torch.dtype | None] = {
+    "float32": None,
+    "bfloat16": torch.bfloat16,
+    "bfloat16+8": torch.bfloat16,
+    "bfloat16+16": torch.bfloat16,
+    "float16": torch.float16,
+}
+CORRECTION: dict[str, torch.dtype] = {"bfloat16+8": torch.int8, "bfloat16+16": torch.int16}
+MASTER_WEIGHTS: dict[str, torch.dtype] = {"bfloat16+8": torch.int8, "bfloat16+16": torch.int16}
+MasterWeightsSpec = bool | Literal["none", "bfloat16+8", "bfloat16+16"] | None
+StorageDtype = Literal["float32", "bfloat16", "bfloat16+8", "bfloat16+16", "float16"]
+
+
+def _normalize_master_weights(value: Any) -> str | None:
+    if value is False or value is None or value == "none":
+        return None
+    if value is True:
+        return "bfloat16+16"
+    if isinstance(value, str) and value in MASTER_WEIGHTS:
+        return value
+    raise ValueError(f"invalid master_weights={value!r}; expected False, True, 'bfloat16+8', or 'bfloat16+16'")
+
+
 _CACHE = 16
 _EXCHANGE_CACHE = 64
 _EXCHANGE_SEQ = itertools.count(1)
 _EMPTY_STATS: Mapping[Any, Tensor] = MappingProxyType({})
 _PARAM_STATS: dict[int, tuple[weakref.ref[Tensor], set[str]]] = {}
 _OBSERVE_PAUSED: ContextVar[bool] = ContextVar("_OBSERVE_PAUSED", default=False)
+# Trace-time deterministic rounding context `(counter, offset, size, param_salt, seq_box)` bound per leaf
+# inside compiled steps so stochastic rounding is replica-identical across HSDP/DDP and resumable across
+# checkpoints/resharding without extra persistent state. `None` outside step (e.g. direct 1-arg tests).
+_ROUND_CTX: (
+    tuple[Tensor, int, int, int | Tensor, list[int], tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None]
+    | None
+) = None
+_SALT_MUL = 0x517CC1B727220A95
+_SALT_MASK = (1 << 63) - 1
 
-AnyExchange = Exchange | ShardExchange | AllGatherExchange
+AnyExchange = Exchange | WorldExchange | ShardExchange | AllGatherExchange
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,74 +146,42 @@ def observation_paused() -> bool:
     return _OBSERVE_PAUSED.get()
 
 
-def _format_bytes(nbytes: int) -> str:
-    value = float(nbytes)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if value < 1024.0 or unit == "TiB":
-            return f"{int(value)} B" if unit == "B" else f"{value:.2f} {unit}"
-        value /= 1024.0
-    return f"{nbytes} B"
-
-
-@dataclass(frozen=True, slots=True)
-class ExecutionSummary:
-    """Zero-allocation execution and persistent-state summary produced on `meta` tensors."""
-
-    routes: dict[int, str]
-    owners: dict[int, int]
-    owner_loads: tuple[int, ...]
-    persistent_state_bytes: int
-    per_param_state_bytes: tuple[int, ...]
-    estimated_workspace_bytes: int
-    required_stats: tuple[StatKey, ...]
-    whole_leaf_count: int
-    elementwise_leaf_count: int
-    compile_mode: str
-
-    def __str__(self) -> str:
-        lines = [
-            f"ExecutionSummary (compile_mode={self.compile_mode})",
-            f"  leaves: {len(self.per_param_state_bytes)} total "
-            f"({self.whole_leaf_count} whole-matrix, {self.elementwise_leaf_count} elementwise)",
-            f"  persistent_state: {_format_bytes(self.persistent_state_bytes)}",
-            f"  estimated_workspace: {_format_bytes(self.estimated_workspace_bytes)}",
-        ]
-        if len(self.owner_loads) > 1 or any(self.owner_loads):
-            total_load = sum(self.owner_loads)
-            if total_load > 0 and len(self.owner_loads) > 1:
-                avg = total_load / len(self.owner_loads)
-                imbalance = max(self.owner_loads) / avg
-                lines.append(f"  owner_loads: {list(self.owner_loads)} (max/mean={imbalance:.2f}x)")
-            else:
-                lines.append(f"  owner_loads: {list(self.owner_loads)}")
-        if self.required_stats:
-            lines.append(f"  required_stats: {', '.join(sk.name for sk in self.required_stats)}")
-        return "\n".join(lines)
-
-
 @dataclass(frozen=True, slots=True)
 class _LeafMeta:
     same_clock: bool
+    has_param_ecc: bool
     stat_keys: tuple[StatKey, ...]
-    mesh_group: str | None
+    mesh_groups: tuple[str, ...]
+    dim0_group: str | None
+    shape: tuple[int, ...]
     size: int
     offset: int
+    box_spec: tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None
+    salt: int
 
 
 @dataclass(frozen=True, slots=True)
 class _GroupPlan:
     chains: tuple[tuple[Callable, ...], ...]
+    splits: tuple[int, ...]
     shapes: tuple[tuple[int, ...], ...]
     whole: tuple[int, ...]
+    active_whole: tuple[int, ...]
+    whole_commits: tuple[bool, ...]
+    whole_stat_keys: tuple[tuple[StatKey, ...], ...]
     skip: frozenset[int]
     exchange: AnyExchange | None
     reads: tuple[int, ...]
     parameters: AnyExchange | None
+    reads_ecc: tuple[int, ...]
+    param_ecc_ex: AnyExchange | None
+    param_ecc_dtypes: tuple[torch.dtype, ...]
     stat_exchanges: tuple[tuple[StatKey, tuple[int, ...], AnyExchange, tuple[torch.dtype, ...]], ...]
     grad_dtypes: tuple[torch.dtype, ...]
     param_dtypes: tuple[torch.dtype, ...]
     update_dtypes: tuple[torch.dtype, ...]
     cell_names: tuple[str, ...]
+    shared_clock: bool
     leaf_meta: tuple[_LeafMeta, ...]
     state_layout: tuple[tuple[tuple[tuple[str, bool], ...], ...], ...]
     buckets: tuple[tuple[int, ...], ...]
@@ -213,19 +211,66 @@ class _FastCache:
     clear_slots: list[int]
 
 
-Leaf = namedtuple("Leaf", "param grad step clock group size offset batched stats", defaults=(False, _EMPTY_STATS))
-# A state tensor of corrected storage: its bf16 value and the bits it keeps below.
-Stored = namedtuple("Stored", "value correction")
+Leaf = namedtuple(
+    "Leaf",
+    "param grad step clock group size offset batched stats dim0_group shape",
+    defaults=(False, _EMPTY_STATS, None, None),
+)
+
+
+class Stored(NamedTuple):
+    """Corrected narrow storage: a `bfloat16` primary tensor paired with `int8` (15-bit) or `int16`
+    (lossless 32-bit fp32) lower bits."""
+
+    value: Tensor
+    correction: Tensor
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.value.dtype
+
+    @property
+    def shape(self) -> torch.Size:
+        return self.value.shape
+
+    @property
+    def device(self) -> torch.device:
+        return self.value.device
 
 
 class _BatchEntry:
-    """Mutable wrapper around a stacked batch buffer so `store` marks only written keys dirty."""
+    """Lazy-stack, cache-on-read, single-flush wrapper around same-shape per-leaf storage tensors."""
 
-    __slots__ = ("buf", "dirty")
+    __slots__ = ("orig", "buf", "dirty")
 
-    def __init__(self, buf: Tensor | Stored) -> None:
-        self.buf = buf
+    def __init__(self, orig: Sequence[Tensor | Stored]) -> None:
+        self.orig = orig
+        self.buf: Tensor | Stored | None = None
         self.dirty = False
+
+
+def _stack_orig(orig: Sequence[Tensor | Stored]) -> Tensor | Stored:
+    if isinstance(orig[0], Stored):
+        return Stored(
+            torch.stack([o.value for o in orig]),  # type: ignore[union-attr]
+            torch.stack([o.correction for o in orig]),  # type: ignore[union-attr]
+        )
+    return torch.stack(orig)  # type: ignore[arg-type]
+
+
+def _flush_batch(entries: Sequence[_BatchEntry]) -> None:
+    """Copy each modified stacked batch buffer back into its per-leaf targets once at bucket exit."""
+    for entry in entries:
+        if not entry.dirty or entry.buf is None:
+            continue
+        buf = entry.buf
+        if isinstance(buf, Stored):
+            for k, dst in enumerate(entry.orig):
+                dst.value.copy_(buf.value[k])  # type: ignore[union-attr]
+                dst.correction.copy_(buf.correction[k])  # type: ignore[union-attr]
+        else:
+            for k, dst in enumerate(entry.orig):
+                dst.copy_(buf[k])  # type: ignore[union-attr]
 
 
 def safe_scale(s: Tensor) -> Tensor:
@@ -275,20 +320,59 @@ def wide(dtype: torch.dtype) -> torch.dtype:
 
 def promote(x: Tensor | Stored | _BatchEntry) -> Tensor:
     """`x` in its compute dtype: a new fp32 tensor for a narrow one, `x` itself otherwise, and a state of
-    corrected storage from its bf16 value and the eight bits it keeps below. A transform reads what it
-    needs from the promoted state before `store` writes that state."""
+    corrected storage reconstructed from its bf16 primary and int8 (`bfloat16+8`) or int16 (`bfloat16+16`)
+    correction bits. A transform reads what it needs from the promoted state before `store` writes back."""
     if isinstance(x, _BatchEntry):
+        if x.buf is None:
+            x.buf = _stack_orig(x.orig)
         x = x.buf
     if isinstance(x, Stored):
         # Reconstruct arithmetically; Inductor matmul templates misclassify int32->fp32 bitcast views as int32.
+        # Keep exp2 argument in [-126, 127] (strictly normal fp32) and scale by 2^-15 or 2^-23 so small
+        # exponents and subnormals never lose bits to fast-math FTZ or overflow when exp == 255.
         word = x.value.view(torch.int16).to(torch.int32)
         exp = (word >> 7) & 0xFF
-        corr = (x.correction.to(torch.int32) & 0xFF).to(torch.float32) * torch.exp2(
-            exp.clamp_min(1).to(torch.float32) - 142.0
-        )
+        if x.correction.dtype is torch.int16:
+            lo = x.correction.to(torch.int32)
+            # Round-to-nearest packing can step up into a power of two (mantissa == 0) with lo < 0;
+            # below that boundary each fp32 ULP is half as wide (exp - 1).
+            step_exp = torch.where(((word & 0x7F) == 0) & (lo < 0) & (exp > 1), exp - 1, exp)
+            scale = torch.exp2(step_exp.clamp(1, 254).to(torch.float32) - 127.0)
+            corr = (lo.to(torch.float32) * (2.0**-23)) * scale
+        else:
+            scale = torch.exp2(exp.clamp(1, 254).to(torch.float32) - 127.0)
+            corr = ((x.correction.to(torch.int32) & 0xFF).to(torch.float32) * (2.0**-15)) * scale
         corr = torch.where(word < 0, -corr, corr)
         return x.value.to(torch.float32) + torch.where(exp == 255, 0.0, corr)
     return x.to(torch.float32) if x.dtype in (torch.float16, torch.bfloat16) else x
+
+
+def raw(x: Tensor | Stored | _BatchEntry) -> Tensor:
+    """Resolve lazy `_BatchEntry` and `Stored` ECC buffers while keeping narrow non-ECC dtypes as-is."""
+    if isinstance(x, _BatchEntry):
+        if x.buf is None:
+            x.buf = _stack_orig(x.orig)
+        x = x.buf
+    return promote(x) if isinstance(x, Stored) else x
+
+
+def state_target(saved: Mapping[str, Any], key: str) -> Tensor | Stored:
+    """Return the local state tensor or `Stored(value, correction)` pair for eager state helpers."""
+    ecc_key = key + ".ecc"
+    return Stored(local(saved[key]), local(saved[ecc_key])) if ecc_key in saved else local(saved[key])
+
+
+def param_target(param: Tensor, saved: Mapping[str, Any]) -> Tensor | Stored:
+    """Return `Stored(local(param), local(saved['param.ecc']))` when master weights are active, else `local(param)`."""
+    return Stored(local(param), local(saved["param.ecc"])) if "param.ecc" in saved else local(param)
+
+
+def write_modal(target: Tensor | Stored, value: Tensor) -> None:
+    """Deterministic write for modal train/eval swaps: lossless `store` for `Stored`, RTN cast for plain tensors."""
+    if isinstance(target, Stored):
+        store(target, value)
+    else:
+        target.copy_(value.to(target.dtype))
 
 
 def host(value: Tensor | float | int) -> float:
@@ -297,13 +381,6 @@ def host(value: Tensor | float | int) -> float:
 
 def local(tensor: Tensor) -> Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
-
-
-def rows(tensor: Tensor) -> Tensor:
-    """The local shard as rows, well defined for empty shards and 0-D scalars."""
-    if tensor.ndim == 0:
-        return tensor.reshape(1, 1)
-    return tensor.reshape(tensor.shape[0], math.prod(tensor.shape[1:]))
 
 
 def arguments(scope: Mapping[str, Any], *consumed: str) -> dict[str, Any]:
@@ -336,33 +413,150 @@ def count(name: str, value: Tensor | float | int, low: int = 1) -> int:
     return int(number)
 
 
+def _mix64(x: Tensor) -> Tensor:
+    """SplitMix64 bijection on int64 tensors."""
+    x = x * -7046029254386353131 + -7046029254386353131
+    x = (x ^ (x >> 30)) * -4658895280553007687
+    x = (x ^ (x >> 27)) * -7723592293110705685
+    return x ^ (x >> 31)
+
+
+def _dither_bits(bits: Tensor, mask: int) -> Tensor:
+    """Uniform integer dither in `[0, mask]`, deterministic under `_ROUND_CTX` and global RNG otherwise.
+    Produces bit-identical bits across batched/unbatched and arbitrary DTensor Shard/Replicate views."""
+    ctx = _ROUND_CTX
+    if ctx is None:
+        return torch.randint_like(bits, 0, mask + 1)
+    counter, offset, size, param_salt, seq_box, box_spec = ctx
+    seq = seq_box[0]
+    seq_box[0] = seq + 1
+    if counter.ndim == 1:
+        b = counter.shape[0]
+        per = bits.numel() // b
+        stride = max(size, per)
+        # param_salt is a (B,) int64 tensor of per-leaf salts matching each unbatched leaf's scalar salt.
+        salts = ((param_salt * 1009 + seq) * _SALT_MUL) & _SALT_MASK
+        index = (
+            torch.arange(per, device=bits.device, dtype=torch.int64)[None, :]
+            + counter.to(torch.int64)[:, None] * stride
+            + salts[:, None]
+        )
+    else:
+        salt = (
+            ((param_salt * 1009 + seq) * _SALT_MUL) & _SALT_MASK
+            if isinstance(param_salt, Tensor)
+            else ((int(param_salt) * 1009 + seq) * _SALT_MUL) & _SALT_MASK
+        )
+        n = bits.numel()
+        stride = max(size, n)
+        if box_spec is not None and n == box_spec[2] and n > 0:
+            gshape, lbox, _ = box_spec
+            g_stride = 1
+            elem_idx: Tensor | None = None
+            for dim_sz, (a, b) in zip(reversed(gshape), reversed(lbox)):
+                coord = torch.arange(a, b, device=bits.device, dtype=torch.int64) * g_stride
+                elem_idx = coord if elem_idx is None else coord.unsqueeze(-1) + elem_idx.unsqueeze(0)
+                g_stride *= dim_sz
+            assert elem_idx is not None
+            index = elem_idx.reshape(-1) + counter.to(torch.int64) * stride + salt
+        else:
+            base = offset if n <= size else 0
+            index = (
+                base + torch.arange(n, device=bits.device, dtype=torch.int64) + counter.to(torch.int64) * stride + salt
+            )
+    return ((_mix64(index) >> 16) & mask).to(torch.int32).view(bits.shape)
+
+
+@contextmanager
+def _rounding_scope(
+    counter: Tensor,
+    offset: int,
+    size: int,
+    param_salt: int | Tensor,
+    box_spec: tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None = None,
+) -> Iterator[None]:
+    global _ROUND_CTX
+    prev = _ROUND_CTX
+    _ROUND_CTX = (counter, offset, size, param_salt, [0], box_spec)
+    try:
+        yield
+    finally:
+        _ROUND_CTX = prev
+
+
 def stochastic_round(x: Tensor) -> Tensor:
     """Round fp32 to bf16 with a uniform dither on the dropped bits, never overflowing finite values to inf."""
     bits = x.to(torch.float32).view(torch.int32)
-    rounded = (bits + torch.randint_like(bits, 0, 1 << 16)) & -65536
+    rounded = (bits + _dither_bits(bits, 0xFFFF)) & -65536
     rounded = torch.where((rounded & 0x7F800000) == 0x7F800000, bits & -65536, rounded)
     return rounded.view(torch.float32).to(torch.bfloat16)
 
 
-def _pack_bf16_ecc(value: Tensor) -> tuple[Tensor, Tensor]:
-    """Stochastically round fp32 to bf16 plus 8-bit int8 correction without overflowing finite values to inf."""
+def _stochastic_round_fp16(x: Tensor) -> Tensor:
+    """Exact value-space stochastic rounding from fp32 to fp16 across normals and subnormals,
+    clamping finite values to ±65504 so finite values never overflow to inf."""
+    x32 = x.to(torch.float32)
+    finite = torch.isfinite(x32)
+    ax = torch.where(finite, x32.abs().clamp(max=65504.0), 0.0)
+    q = ax.to(torch.float16)
+    q_bits = q.view(torch.int16)
+    qf = q.to(torch.float32)
+    ge = ax >= qf
+    lo_bits = torch.where(ge, q_bits, (q_bits - 1).clamp(min=0))
+    hi_bits = torch.where(ge, (q_bits + (ax > qf).to(torch.int16)).clamp(max=0x7BFF), q_bits)
+    lo = lo_bits.view(torch.float16).to(torch.float32)
+    hi = hi_bits.view(torch.float16).to(torch.float32)
+    u = (_dither_bits(x32.view(torch.int32), 0xFFFFFF).to(torch.float32) + 0.5) * (2.0**-24)
+    chosen_bits = torch.where((ax - lo) > u * (hi - lo), hi_bits, lo_bits)
+    sign_bit = ((x32.view(torch.int32) >> 16) & -32768).to(torch.int16)
+    out = (chosen_bits | sign_bit).view(torch.float16)
+    return torch.where(finite, out, x32.to(torch.float16))
+
+
+def _pack_bf16_ecc(value: Tensor, corr_dtype: torch.dtype = torch.int8) -> tuple[Tensor, Tensor]:
+    """Pack fp32 into bf16 plus int8 (stochastically rounded 15-bit) or int16 (round-to-nearest bf16
+    + signed int16 bit residual, bijective lossless fp32 across all normals, subnormals, and ±0)."""
     bits = value.to(torch.float32).view(torch.int32)
-    rounded = (bits + torch.randint_like(bits, 0, 256)) & -256
+    if corr_dtype is torch.int16:
+        finite = (bits & 0x7F800000) != 0x7F800000
+        rounded = bits + 0x8000
+        ovf = finite & ((rounded & 0x7F800000) == 0x7F800000)
+        hi = torch.where(finite & ~ovf, rounded >> 16, bits >> 16).to(torch.int16)
+        lo = torch.where(finite, (bits - (hi.to(torch.int32) << 16)).clamp(-32768, 32767), 0).to(torch.int16)
+        return hi.view(torch.bfloat16), lo
+    rounded = (bits + _dither_bits(bits, 0xFF)) & -256
     rounded = torch.where((rounded & 0x7F800000) == 0x7F800000, bits & -256, rounded)
     return (rounded >> 16).to(torch.int16).view(torch.bfloat16), ((rounded >> 8) & 0xFF).to(torch.int8)
 
 
 def store(target: Tensor | Stored | _BatchEntry, value: Tensor) -> None:
-    """Write `value` into `target`; bf16 targets take stochastic rounding.
-    A state of corrected storage keeps the top 24 bits of the fp32 word, the low eight rounded
-    stochastically and never on to infinity."""
+    """Write `value` into `target`; bf16 and fp16 targets take deterministic stochastic rounding.
+    Corrected `Stored` targets keep top 24 bits (`int8`, low 8 rounded stochastically) or all 32 bits
+    (`int16`, lossless fp32 split), never overflowing finite values to infinity."""
     if isinstance(target, _BatchEntry):
+        first = target.orig[0]
+        if isinstance(first, Stored):
+            if first.value.is_meta:
+                return
+            vals, corrs = _pack_bf16_ecc(value, first.correction.dtype)
+            target.buf = Stored(vals, corrs)
+            target.dirty = True
+            return
+        if first.is_meta:
+            return
+        if first.dtype is torch.bfloat16 and value.dtype is not torch.bfloat16:
+            value = stochastic_round(value)
+        elif first.dtype is torch.float16 and value.dtype is not torch.float16:
+            value = _stochastic_round_fp16(value)
+        elif value.dtype is not first.dtype:
+            value = value.to(first.dtype)
+        target.buf = value
         target.dirty = True
-        target = target.buf
+        return
     if isinstance(target, Stored):
         if target.value.is_meta:
             return
-        vals, corrs = _pack_bf16_ecc(value)
+        vals, corrs = _pack_bf16_ecc(value, target.correction.dtype)
         target.value.copy_(vals)
         target.correction.copy_(corrs)
         return
@@ -370,28 +564,41 @@ def store(target: Tensor | Stored | _BatchEntry, value: Tensor) -> None:
         return
     if target.dtype is torch.bfloat16 and value.dtype is not torch.bfloat16:
         value = stochastic_round(value)
+    elif target.dtype is torch.float16 and value.dtype is not torch.float16:
+        value = _stochastic_round_fp16(value)
     target.copy_(value)
 
 
-def _copy_batch_back(targets: Sequence[Tensor | Stored], buf: Tensor | Stored) -> None:
-    """Copy a stacked storage buffer back into each leaf's target without double rounding."""
-    if isinstance(buf, Stored):
-        for k, target in enumerate(targets):
-            target.value.copy_(buf.value[k])
-            target.correction.copy_(buf.correction[k])
-    else:
-        for k, target in enumerate(targets):
-            target.copy_(buf[k])
+def _group_tuple(groups: str | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not groups:
+        return ()
+    return (groups,) if isinstance(groups, str) else tuple(groups)
+
+
+def _reduce_over(t: Tensor, op: str, groups: str | tuple[str, ...] | None) -> Tensor:
+    for g in _group_tuple(groups):
+        t = all_reduce(t, op, g)
+    return t
+
+
+def _dim0_group(leaf: Leaf) -> str | tuple[str, ...] | None:
+    return leaf.dim0_group if leaf.shape is not None else leaf.group
+
+
+def _non_dim0_groups(leaf: Leaf) -> tuple[str, ...]:
+    if leaf.shape is None:
+        return ()
+    return tuple(g for g in _group_tuple(leaf.group) if g != leaf.dim0_group)
 
 
 def leaf_sum(x: Tensor, leaf: Leaf) -> Tensor:
-    """Sum over the whole leaf (per batch item when `leaf.batched`), across shard holders."""
+    """Sum over the whole leaf (per batch item when `leaf.batched`), across all sharded mesh dims."""
     if leaf.batched:
         dims = tuple(range(1, x.ndim))
         total = x.sum(dims, keepdim=True) if dims else x
-        return all_reduce(total, "sum", leaf.group) if leaf.group else total
+        return _reduce_over(total, "sum", leaf.group)
     total = x.sum()
-    return all_reduce(total.view(1), "sum", leaf.group)[0] if leaf.group else total
+    return _reduce_over(total.view(1), "sum", leaf.group)[0] if _group_tuple(leaf.group) else total
 
 
 def leaf_max(x: Tensor, leaf: Leaf) -> Tensor:
@@ -404,26 +611,87 @@ def leaf_max(x: Tensor, leaf: Leaf) -> Tensor:
             top = x.amax(dims, keepdim=True)
         else:
             top = x.new_full((x.shape[0],) + (1,) * len(dims), -math.inf)
-        return all_reduce(top, "max", leaf.group) if leaf.group else top
+        return _reduce_over(top, "max", leaf.group)
     top = x.amax() if x.numel() else x.new_full((), -math.inf)
-    return all_reduce(top.view(1), "max", leaf.group)[0] if leaf.group else top
+    return _reduce_over(top.view(1), "max", leaf.group)[0] if _group_tuple(leaf.group) else top
 
 
 def leaf_norm(x: Tensor, leaf: Leaf) -> Tensor:
-    """Max-scaled L2 norm over the whole leaf: avoids overflow and underflow for extreme finite scales."""
+    """Overflow- and underflow-free L2 norm over the whole leaf.
+    Uses a single fp64-accumulated pass (1 DRAM read, 1 collective) for non-fp64 inputs since every
+    finite fp32/bf16/fp16 square fits inside fp64 normal range with >1e215x headroom; falls back to
+    2-pass max-scaling for fp64."""
+    if x.dtype is not torch.float64:
+        return leaf_sum(x.to(torch.float64).square(), leaf).sqrt().to(x.dtype)
     s = leaf_max(x.abs(), leaf).clamp_min(0.0)
     return s * leaf_sum((x / safe_scale(s)).square(), leaf).sqrt()
 
 
+def leaf_sums(xs: Sequence[Tensor], leaf: Leaf) -> tuple[Tensor, ...]:
+    """Sum multiple tensors over the whole leaf in a single cross-shard reduction."""
+    if leaf.batched:
+        dims = tuple(range(1, xs[0].ndim))
+        stacked = torch.stack([x.sum(dims, keepdim=True) if dims else x for x in xs], dim=0)
+    else:
+        stacked = torch.stack([x.sum() for x in xs])
+    reduced = _reduce_over(stacked, "sum", leaf.group)
+    return reduced.unbind(0)
+
+
+def leaf_norms(xs: Sequence[Tensor], leaf: Leaf) -> tuple[Tensor, ...]:
+    """Compute multiple L2 norms on the same leaf with a single cross-shard reduction."""
+    if not xs:
+        return ()
+    if len(xs) == 1:
+        return (leaf_norm(xs[0], leaf),)
+    if all(x.dtype is not torch.float64 for x in xs):
+        return tuple(
+            r.sqrt().to(x.dtype) for r, x in zip(leaf_sums([x.to(torch.float64).square() for x in xs], leaf), xs)
+        )
+    if leaf.batched:
+        dims = tuple(range(1, xs[0].ndim))
+        max_list = [
+            x.abs().amax(dims, keepdim=True)
+            if (dims and x.numel())
+            else (x.abs() if not dims else x.new_full((x.shape[0],) + (1,) * len(dims), -math.inf))
+            for x in xs
+        ]
+        top_all = torch.stack(max_list, dim=0)
+        top_all = _reduce_over(top_all, "max", leaf.group).clamp_min(0.0)
+        scales = top_all.unbind(0)
+        sq_list = [
+            (x / safe_scale(s)).square().sum(dims, keepdim=True) if dims else (x / safe_scale(s)).square()
+            for x, s in zip(xs, scales)
+        ]
+        sq_all = torch.stack(sq_list, dim=0)
+        sq_all = _reduce_over(sq_all, "sum", leaf.group)
+        return tuple(s * r.sqrt() for s, r in zip(scales, sq_all.unbind(0)))
+    max_list = [x.abs().amax() if x.numel() else x.new_full((), -math.inf) for x in xs]
+    top_all = torch.stack(max_list)
+    top_all = _reduce_over(top_all, "max", leaf.group).clamp_min(0.0)
+    scales = top_all.unbind(0)
+    sq_all = torch.stack([(x / safe_scale(s)).square().sum() for x, s in zip(xs, scales)])
+    sq_all = _reduce_over(sq_all, "sum", leaf.group)
+    return tuple(s * r.sqrt() for s, r in zip(scales, sq_all.unbind(0)))
+
+
 def leaf_sum_dim0(x: Tensor, leaf: Leaf) -> Tensor:
-    """Sum along leaf dim 0 over the whole leaf, across the ranks holding its shards."""
+    """Sum along leaf dim 0 over the whole leaf, reducing only across the mesh dim sharding axis 0."""
     dim = 1 if leaf.batched else 0
     total = x.sum(dim, keepdim=True)
-    return all_reduce(total, "sum", leaf.group) if leaf.group else total
+    return _reduce_over(total, "sum", _dim0_group(leaf))
+
+
+def leaf_sums_dim0(xs: Sequence[Tensor], leaf: Leaf) -> tuple[Tensor, ...]:
+    """Sum multiple tensors along leaf dim 0 in a single cross-shard reduction."""
+    dim = 1 if leaf.batched else 0
+    stacked = torch.stack([x.sum(dim, keepdim=True) for x in xs], dim=0)
+    reduced = _reduce_over(stacked, "sum", _dim0_group(leaf))
+    return reduced.unbind(0)
 
 
 def leaf_max_dim0(x: Tensor, leaf: Leaf) -> Tensor:
-    """Maximum along leaf dim 0 over the whole leaf, across shard holders (safe for empty shards)."""
+    """Maximum along leaf dim 0 over the whole leaf, safe for empty shards."""
     dim = 1 if leaf.batched else 0
     if x.shape[dim]:
         top = x.amax(dim, keepdim=True)
@@ -431,19 +699,35 @@ def leaf_max_dim0(x: Tensor, leaf: Leaf) -> Tensor:
         top = x.new_full((x.shape[0], 1, *x.shape[2:]), -math.inf)
     else:
         top = x.new_full((1, x.shape[1]), -math.inf)
-    return all_reduce(top, "max", leaf.group) if leaf.group else top
+    return _reduce_over(top, "max", _dim0_group(leaf))
 
 
 def leaf_col_norm(x: Tensor, leaf: Leaf) -> Tensor:
-    """Max-scaled column L2 norm along leaf dim 0 over the whole leaf."""
+    """Overflow- and underflow-free column L2 norm along leaf dim 0 over the whole leaf."""
+    if x.dtype is not torch.float64:
+        return leaf_sum_dim0(x.to(torch.float64).square(), leaf).sqrt().to(x.dtype)
     s = leaf_max_dim0(x.abs(), leaf).clamp_min(0.0)
     return s * leaf_sum_dim0((x / safe_scale(s)).square(), leaf).sqrt()
+
+
+def leaf_row_norm(flat: Tensor, leaf: Leaf) -> Tensor:
+    """Overflow- and underflow-free per-row L2 norm along the last axis, reducing across any sharded
+    non-leading mesh dims (zero collectives for unsharded or `Shard(0)` leaves)."""
+    groups = _non_dim0_groups(leaf)
+    if flat.dtype is not torch.float64:
+        sq = flat.to(torch.float64).square().sum(dim=-1, keepdim=True)
+        return _reduce_over(sq, "sum", groups).sqrt().to(flat.dtype)
+    s = flat.abs().amax(dim=-1, keepdim=True) if flat.shape[-1] else flat.new_zeros((*flat.shape[:-1], 1))
+    s = _reduce_over(s, "max", groups).clamp_min(0.0)
+    sq = (flat / safe_scale(s)).square().sum(dim=-1, keepdim=True)
+    return s * _reduce_over(sq, "sum", groups).sqrt()
 
 
 def hash_normal(like: Tensor, counter: Tensor, offset: int = 0, size: int | None = None) -> Tensor:
     """Standard normal noise from a counter-based hash of the element index and `counter` (splitmix64
     then Box-Muller): identical in eager and compiled runs and on every rank, so a preconditioner's
-    probe vector is reproducible and an oracle can replay it. Supports batched `counter` of shape `(B,)`
+    probe vector is reproducible and an oracle can replay it. Runs Box-Muller in `float64` when
+    `like.dtype is torch.float64` and in `float32` otherwise. Supports batched `counter` of shape `(B,)`
     for `like` of shape `(B, *leaf_shape)`."""
     if counter.ndim == 1:
         leaf_numel = like[0].numel() if size is None else size
@@ -457,18 +741,15 @@ def hash_normal(like: Tensor, counter: Tensor, offset: int = 0, size: int | None
         index = (
             offset + torch.arange(like.numel(), device=like.device, dtype=torch.int64) + counter.to(torch.int64) * size
         )
-
-    def mix(x: Tensor) -> Tensor:
-        x = x * -7046029254386353131 + 0x9E3779B97F4A7C15
-        x = (x ^ (x >> 30)) * -4658895280553007687
-        x = (x ^ (x >> 27)) * -7723592293110705685
-        return x ^ (x >> 31)
-
-    def uniform(x: Tensor) -> Tensor:
-        return ((x >> 11) & ((1 << 53) - 1)).to(torch.float64) / float(1 << 53) + 2.0**-54
-
-    u1, u2 = uniform(mix(index)), uniform(mix(index + 0x632BE59BD9B4E019))
-    return ((-2 * u1.log()).sqrt() * (2 * math.pi * u2).cos()).view(like.shape).to(like.dtype)
+    h1, h2 = _mix64(index), _mix64(index + 0x632BE59BD9B4E019)
+    if like.dtype is torch.float64:
+        u1 = ((h1 >> 11) & ((1 << 53) - 1)).to(torch.float64) / float(1 << 53) + 2.0**-54
+        u2 = ((h2 >> 11) & ((1 << 53) - 1)).to(torch.float64) / float(1 << 53) + 2.0**-54
+    else:
+        # 23-bit midpoints in [2^-24, 1 - 2^-24]: every value is exact in fp32 and strictly in (0, 1).
+        u1 = ((h1 >> 41) & ((1 << 23) - 1)).to(torch.float32) * (2.0**-23) + 2.0**-24
+        u2 = ((h2 >> 41) & ((1 << 23) - 1)).to(torch.float32) * (2.0**-23) + 2.0**-24
+    return ((-2.0 * u1.log()).sqrt() * (2.0 * math.pi * u2).cos()).view(like.shape).to(like.dtype)
 
 
 def debias(step: Tensor, omb: Tensor, cells: Mapping[str, Any] | None = None) -> Tensor:
@@ -614,6 +895,11 @@ def is_step_dependent(fn: Callable[..., Any], group: Mapping[str, Any]) -> bool:
     return bool(spec(group)) if callable(spec) else bool(spec)
 
 
+def parameter_of(fn: Callable[..., Any], group: Mapping[str, Any] | None = None) -> bool:
+    spec = fn.parameter
+    return bool(spec(group or {})) if callable(spec) else bool(spec)
+
+
 def chain_storage_keys(
     chain: Sequence[Callable[..., Any]], group: Mapping[str, Any], param: Tensor | None = None
 ) -> tuple[tuple[tuple[str, str], ...], ...]:
@@ -623,8 +909,8 @@ def chain_storage_keys(
     counts: dict[str, int] = {}
     for ks in per_fn:
         for k in ks:
-            if k == "step":
-                raise ValueError("transform state key 'step' is reserved")
+            if k in ("step", "param.ecc"):
+                raise ValueError(f"transform state key {k!r} is reserved")
             counts[k] = counts.get(k, 0) + 1
     return tuple(tuple((k, k if counts[k] == 1 else f"{t_idx}.{k}") for k in ks) for t_idx, ks in enumerate(per_fn))
 
@@ -636,12 +922,12 @@ def transform(
     init: Callable[[Tensor, Tensor, Mapping[str, Any], torch.dtype], dict[str, Tensor | None]] | None = None,
     wide: tuple[str, ...] | Callable[..., tuple[str, ...]] = (),
     transport: Mapping[str, str] | Callable[[Mapping[str, Any]], Mapping[str, str]] | None = None,
-    workspace: Callable[[tuple[int, ...], Mapping[str, Tensor], Mapping[str, Any]], int] | None = None,
     cost: Callable[[Tensor, Mapping[str, Any]], int] | None = None,
     whole: bool = False,
     applies: bool = False,
+    retract: bool = False,
     seeds: bool = False,
-    parameter: bool = False,
+    parameter: bool | Callable[[Mapping[str, Any]], bool] = False,
     batchable: bool = True,
     step_dependent: bool | Callable[[Mapping[str, Any]], bool] = False,
     reads: tuple[StatKey, ...] | Callable[[Mapping[str, Any]], tuple[StatKey, ...]] = (),
@@ -651,12 +937,14 @@ def transform(
     `keys` names its logical state (a tuple, `fn(group)`, or `fn(group, param)`); `hyper(group)` its
     validated fp64 cell values; `constants(group)` Python compile-time branch flags; `init` state
     creation; `wide` keys that must stay in wide compute dtype; `transport` maps state keys to frame
-    transport rules (e.g. `"linear"` or `"rms"`); `workspace` and `cost` estimate memory/compute for
-    `summary()` and owner load balancing; `whole` requests the full leaf on its owner; `applies`
-    writes `leaf.param` itself; `seeds` consumes the first observation without writing `leaf.param`;
-    `parameter` gathers `leaf.param` for whole transforms; `batchable` allows same-shape stacking;
-    `step_dependent` re-evaluates `hyper(group)` after `group["step"]` increments; `reads` declares
-    consumed `StatKey`s (static tuple or `fn(group)`)."""
+    transport rules (e.g. `"linear"` or `"rms"`); `cost` estimates compute for owner load balancing;
+    `whole` requests the full leaf on its owner; `applies` commits the update to `leaf.param`
+    (returning the new wide parameter tensor or writing `leaf.param` and returning `None`); `retract`
+    projects the committed parameter tensor `p -> p_proj` before the single terminal `store`; `seeds`
+    consumes the first observation without writing `leaf.param`; `parameter` gathers `leaf.param` for
+    whole transforms; `batchable` allows same-shape stacking; `step_dependent` re-evaluates
+    `hyper(group)` after `group["step"]` increments; `reads` declares consumed `StatKey`s (static
+    tuple or `fn(group)`)."""
 
     def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
         key_spec = keys[0] if len(keys) == 1 and callable(keys[0]) else tuple(keys)
@@ -668,12 +956,12 @@ def transform(
         fn.wide = wide if callable(wide) else tuple(wide)
         fn._wide_arity = _arity(wide) if callable(wide) else (0, 0)
         fn.transport = transport
-        fn.workspace = workspace
         fn.cost = cost
         fn.whole = whole
         fn.applies = applies
+        fn.retract = retract
         fn.seeds = seeds
-        fn.parameter = parameter
+        fn.parameter = True if retract and parameter is False else parameter
         fn.batchable = batchable
         fn.step_dependent = step_dependent
         fn.reads = reads if callable(reads) else tuple(reads)
@@ -682,10 +970,59 @@ def transform(
     return wrap
 
 
+def _whole_split(chain: Sequence[Callable[..., Any]]) -> int:
+    """Prefix length up through the last `whole=True` transform (`0` for pure elementwise chains)."""
+    return max((k + 1 for k, fn in enumerate(chain) if fn.whole), default=0)
+
+
+def apply_value(leaf: Leaf, update: Tensor, cells: Mapping[str, Any]) -> Tensor:
+    """Return `p * (1 - lr * wd) - lr * u` in `p`'s compute dtype without storing."""
+    p = promote(leaf.param)
+    return p * decay_scale(cells, p.dtype) - scalar(cells, "lr", p.dtype) * update.to(p.dtype)
+
+
 def apply(leaf: Leaf, update: Tensor, cells: Mapping[str, Any]) -> None:
     """p = p * (1 - lr * wd) - lr * u."""
-    p = promote(leaf.param)
-    store(leaf.param, p * decay_scale(cells, p.dtype) - scalar(cells, "lr", p.dtype) * update.to(p.dtype))
+    store(leaf.param, apply_value(leaf, update, cells))
+
+
+def run_chain(
+    chain: Sequence[Callable[..., Any]],
+    u: Tensor | None,
+    leaf: Leaf,
+    states: Sequence[dict[str, Any]],
+    cells: Mapping[str, Any],
+    *,
+    commit: bool = True,
+    initial_p: Tensor | None = None,
+) -> Tensor | None:
+    """Execute a 3-stage `direction -> commit -> retract` transform chain with a single terminal `store`."""
+    p = initial_p
+    committed = initial_p is not None
+    for fn, st in zip(chain, states):
+        if fn.retract:
+            if not committed:
+                p = apply_value(leaf, u, cells)  # type: ignore[arg-type]
+                committed = True
+                u = None
+            elif p is None:
+                p = promote(leaf.param)
+            p = fn(p, leaf, st, cells)
+        elif fn.applies:
+            p = fn(u, leaf, st, cells)
+            committed = True
+            u = None
+        else:
+            u = fn(u, leaf, st, cells)
+    if not commit:
+        if committed:
+            return promote(leaf.param) if p is None else p
+        return u
+    if not committed:
+        p = apply_value(leaf, u, cells)  # type: ignore[arg-type]
+    if p is not None:
+        store(leaf.param, p)
+    return None
 
 
 def chain_update(
@@ -694,10 +1031,7 @@ def chain_update(
     states: Sequence[dict[str, Any]],
     cells: Mapping[str, Any],
 ) -> Tensor | None:
-    update = promote(leaf.grad)
-    for fn, state in zip(chain, states):
-        update = fn(update, leaf, state, cells)
-    return update
+    return run_chain(chain, promote(leaf.grad), leaf, states, cells, commit=False)
 
 
 def chain_step(
@@ -706,9 +1040,7 @@ def chain_step(
     states: Sequence[dict[str, Any]],
     cells: Mapping[str, Any],
 ) -> None:
-    update = chain_update(chain, leaf, states, cells)
-    if not chain[-1].applies:
-        apply(leaf, update, cells)
+    run_chain(chain, promote(leaf.grad), leaf, states, cells, commit=True)
 
 
 def _tensor_spec(t: Tensor) -> tuple[Any, ...]:
@@ -736,7 +1068,8 @@ class Optimizer(torch.optim.Optimizer):
     `cross_layer_sharding` (`True`/`"world"`, `"shard"`, or `False`)."""
 
     chains: dict[str, tuple[Callable[..., Any], ...]] = {}
-    options: tuple[str, ...] = ("gradient", "storage_dtype")
+    stat_options: tuple[str, ...] = ("gradient",)
+    options: tuple[str, ...] = ("gradient", "storage_dtype", "master_weights")
 
     def __init__(
         self,
@@ -746,8 +1079,9 @@ class Optimizer(torch.optim.Optimizer):
         chains: Mapping[str, Sequence[Callable[..., Any]]] | Sequence[Callable[..., Any]] | None = None,
         route: Callable[[Tensor, Mapping[str, Any]], str] | None = None,
         gradient: StatKey | Any = None,
-        storage_dtype: str = "float32",
-        cross_layer_sharding: bool | Literal["world", "shard"] = True,
+        storage_dtype: StorageDtype = "float32",
+        master_weights: MasterWeightsSpec = False,
+        cross_layer_sharding: bool | Literal["world", "shard"] = "shard",
         combo_kernels: bool = True,
         **extra_defaults: Any,
     ) -> None:
@@ -775,7 +1109,11 @@ class Optimizer(torch.optim.Optimizer):
         merged = dict(defaults or {})
         merged.update(extra_defaults)
         merged["gradient"] = resolve_stat_key(gradient)
+        for opt_name in self.stat_options:
+            if opt_name in merged:
+                merged[opt_name] = resolve_stat_key(merged[opt_name])
         merged["storage_dtype"] = storage_dtype
+        merged["master_weights"] = _normalize_master_weights(master_weights)
         for name, chain in self.chains.items():
             if not chain:
                 raise ValueError(f"chain {name!r} is empty")
@@ -787,11 +1125,20 @@ class Optimizer(torch.optim.Optimizer):
         self._cells: dict[int, dict[str, list[Any]]] = {}
         self._compiled: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
         self._exchanges: OrderedDict[tuple[Any, ...], tuple[int, AnyExchange]] = OrderedDict()
-        self._shard_meta: dict[int, tuple[str | None, int]] = {}
+        self._shard_meta: dict[
+            int,
+            tuple[tuple[str, ...], str | None, int, tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None],
+        ] = {}
+        self._unseeded: set[int] = set()
+        self._synced_groups: dict[int, bool] = {}
         self._last_step: _FastCache | None = None
         super().__init__(params, merged)
         for group in self.param_groups:
-            group["gradient"] = resolve_stat_key(group.get("gradient"))
+            self._synced_groups[id(group)] = True
+            for opt_name in self.stat_options:
+                if opt_name in group:
+                    group[opt_name] = resolve_stat_key(group[opt_name])
+            group["master_weights"] = _normalize_master_weights(group.get("master_weights", False))
             self.hyper(group)
             self._validate_group_stats(group)
         # Re-balance all initial whole leaves jointly across all initial groups (super().__init__ ran add_param_group per group).
@@ -809,8 +1156,11 @@ class Optimizer(torch.optim.Optimizer):
         return {key for fn in chain for key in reads_of(fn, group)}
 
     def _validate_group_stats(self, group: Mapping[str, Any]) -> None:
-        resolve_stat_key(group.get("gradient"))
         all_reads = {key for chain in self.chains.values() for key in self._chain_reads(chain, group)}
+        for opt_name in self.stat_options:
+            sk = resolve_stat_key(group.get(opt_name))
+            if sk is not None and opt_name != "gradient" and sk not in all_reads:
+                raise ValueError(f"{type(self).__name__} does not support {opt_name}={sk.name!r}")
         for stat in group.get("stats", ()):
             if not isinstance(stat, StatKey) or stat not in all_reads:
                 raise ValueError(f"{type(self).__name__} does not consume stat {stat!r}")
@@ -855,6 +1205,7 @@ class Optimizer(torch.optim.Optimizer):
         resolve_stat_key(group.get("gradient"))
         if group.get("storage_dtype", "float32") not in STORAGE:
             raise ValueError(f"invalid storage_dtype={group.get('storage_dtype')!r}")
+        _normalize_master_weights(group.get("master_weights", False))
         cells = {
             "lr": checked("lr", group["lr"]),
             "weight_decay": checked("weight_decay", group.get("weight_decay", 0.0)),
@@ -892,11 +1243,15 @@ class Optimizer(torch.optim.Optimizer):
         costs = [self._leaf_cost(p, g, ch) for p, g, ch in pending]
         for i in sorted(range(len(costs)), key=lambda i: (-costs[i], i)):
             p = pending[i][0]
+            lay = layout(p)
             if self._sharding_mode == "shard":
-                lay = layout(p)
-                candidates = lay.group_members(local_rank)
+                if lay.replicated:
+                    # Keep replicated leaves local without bumping one rank's shard-group load asymmetrically.
+                    self._owners[id(p)] = local_rank
+                    continue
+                candidates: Sequence[int] = lay.group_members(local_rank)
             else:
-                candidates = range(w)
+                candidates = lay.mesh_ranks if lay.mesh_ranks else tuple(range(w))
             owner = min(candidates, key=lambda r: (self._loads[r], r))
             self._owners[id(p)] = owner
             self._loads[owner] += costs[i]
@@ -906,12 +1261,19 @@ class Optimizer(torch.optim.Optimizer):
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         merged = {**self.defaults, **{key: value for key, value in param_group.items() if key != "params"}}
-        merged["gradient"] = resolve_stat_key(merged.get("gradient"))
+        for opt_name in self.stat_options:
+            if opt_name in merged:
+                merged[opt_name] = resolve_stat_key(merged[opt_name])
+        merged["master_weights"] = _normalize_master_weights(merged.get("master_weights", False))
         self.hyper(merged)
         self._validate_group_stats(merged)
         super().add_param_group(param_group)
         added = self.param_groups[-1]
-        added["gradient"] = merged["gradient"]
+        self._synced_groups[id(added)] = True
+        for opt_name in self.stat_options:
+            if opt_name in merged:
+                added[opt_name] = merged[opt_name]
+        added["master_weights"] = merged["master_weights"]
         whole_entries = [
             (p, added, self.chains[self.route(p, added)])
             for p in added["params"]
@@ -923,21 +1285,29 @@ class Optimizer(torch.optim.Optimizer):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         for group in state_dict["param_groups"]:
             merged = {**self.defaults, **{key: value for key, value in group.items() if key != "params"}}
-            merged["gradient"] = resolve_stat_key(merged.get("gradient"))
+            for opt_name in self.stat_options:
+                if opt_name in merged:
+                    merged[opt_name] = resolve_stat_key(merged[opt_name])
+            merged["master_weights"] = _normalize_master_weights(merged.get("master_weights", False))
             self.hyper(merged)
             self._validate_group_stats(merged)
         super().load_state_dict(state_dict)
         # torch narrows floating state to the parameter dtype while loading; heavyball state keeps its own.
         params = {}
         for saved, group in zip(state_dict["param_groups"], self.param_groups):
-            group["gradient"] = resolve_stat_key(group.get("gradient"))
+            for opt_name in self.stat_options:
+                if opt_name in group:
+                    group[opt_name] = resolve_stat_key(group[opt_name])
+            group["master_weights"] = _normalize_master_weights(group.get("master_weights", False))
             params.update(zip(saved["params"], group["params"]))
         for index, saved in state_dict["state"].items():
             for key, value in saved.items():
                 if isinstance(value, Tensor):
-                    self.state[params[index]][key] = value.to(device=params[index].device)
+                    self.state[params[index]][key] = value.detach().to(device=params[index].device, copy=True)
         self._cells.clear()
         self._shard_meta.clear()
+        self._unseeded.clear()
+        self._synced_groups.clear()
         self._clear_fast_grads()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
@@ -966,16 +1336,12 @@ class Optimizer(torch.optim.Optimizer):
             return entry
         self._assign_whole_list([(p, group, self.chains[self.route(p, group)]) for p in matrix])
         layouts = [layout(p) for p in matrix]
-        flat = [
-            type(l)(l.shape[:1] + (math.prod(l.shape[1:]),), l.ranges, l.holders, l.coords, l.index, l.shard_group)
-            for l in layouts
-        ]
         if self._sharding_mode == "world":
-            exchange: AnyExchange = Exchange(flat, [self._owners[id(p)] for p in matrix])
+            exchange: AnyExchange = WorldExchange(layouts, [self._owners[id(p)] for p in matrix])
         elif self._sharding_mode == "shard":
-            exchange = ShardExchange(flat, [self._owners[id(p)] for p in matrix])
+            exchange = ShardExchange(layouts, [self._owners[id(p)] for p in matrix])
         else:
-            exchange = AllGatherExchange(flat)
+            exchange = AllGatherExchange(layouts)
         entry = (next(_EXCHANGE_SEQ), exchange)
         self._exchanges[key] = entry
         if len(self._exchanges) > _EXCHANGE_CACHE:
@@ -993,40 +1359,57 @@ class Optimizer(torch.optim.Optimizer):
         full_param: Tensor | None,
         full_grad: Tensor | None,
         owned: bool,
+        local_grad: Tensor | None = None,
     ) -> dict[str, Tensor]:
         state: dict[str, Tensor] = {"step": torch.zeros((), dtype=torch.int64, device=param.device)}
-        if not owned:
+        mw = _normalize_master_weights(group.get("master_weights", False))
+        if mw is not None:
+            if param.dtype is torch.float16:
+                raise ValueError(f"master_weights={mw!r} is only supported for bfloat16 parameters (got torch.float16)")
+            if param.dtype is torch.bfloat16:
+                state["param.ecc"] = torch.zeros_like(param, dtype=MASTER_WEIGHTS[mw])
+        split = _whole_split(chain)
+        if not owned and split == len(chain):
             return state
         storage = group.get("storage_dtype", "float32")
+        if storage != "float32" and param.dtype is torch.float64:
+            raise ValueError(f"storage_dtype={storage!r} is not supported for torch.float64 parameters; use 'float32'")
         wide_dtype = wide(param.dtype)
         narrow_dtype, correction = STORAGE[storage], CORRECTION.get(storage)
-        key_maps = chain_storage_keys(chain, group, full_param)
-        for fn, key_map in zip(chain, key_maps):
-            made = fn.init(full_param, full_grad, group, wide_dtype) if fn.init else {}
-            wide_keys = wide_of(fn, group, full_param)
+        key_maps = chain_storage_keys(chain, group, full_param if (split > 0 and full_param is not None) else param)
+        for t_idx, (fn, key_map) in enumerate(zip(chain, key_maps)):
+            if t_idx < split:
+                if not owned:
+                    continue
+                tp, tg = full_param, full_grad
+            else:
+                tp = param
+                tg = local_grad if local_grad is not None else full_grad
+            made = fn.init(tp, tg, group, wide_dtype) if fn.init else {}
+            wide_keys = wide_of(fn, group, tp)
             for logical_key, storage_key in key_map:
-                raw = made[logical_key] if logical_key in made else torch.zeros_like(full_param, dtype=wide_dtype)
-                if raw is None:
+                raw_val = made[logical_key] if logical_key in made else torch.zeros_like(tp, dtype=wide_dtype)
+                if raw_val is None:
                     continue
                 if (
                     narrow_dtype is not None
-                    and raw.ndim > 0
+                    and raw_val.ndim > 0
                     and logical_key not in wide_keys
-                    and raw.is_floating_point()
+                    and raw_val.is_floating_point()
                 ):
-                    value = torch.zeros_like(raw, dtype=narrow_dtype)
+                    value = torch.zeros_like(raw_val, dtype=narrow_dtype)
                     if correction is not None:
                         ecc = torch.zeros_like(value, dtype=correction)
-                        if raw.numel() and not raw.is_meta:
-                            store(Stored(local(value), local(ecc)), local(raw))
+                        if raw_val.numel() and not raw_val.is_meta:
+                            store(Stored(local(value), local(ecc)), local(raw_val))
                         state[storage_key] = value
                         state[storage_key + ".ecc"] = ecc
                     else:
-                        if raw.numel() and not raw.is_meta:
-                            store(local(value), local(raw))
+                        if raw_val.numel() and not raw_val.is_meta:
+                            store(local(value), local(raw_val))
                         state[storage_key] = value
                 else:
-                    state[storage_key] = raw
+                    state[storage_key] = raw_val
         return state
 
     def _cells_for(
@@ -1060,11 +1443,20 @@ class Optimizer(torch.optim.Optimizer):
                     pos += 1
                 cells["_memo"] = {}
                 leaves: list[Leaf] = []
+                first_step: Tensor | None = None
                 for lm in gp.leaf_meta:
-                    param, grad, step = flat_args[pos], flat_args[pos + 1], flat_args[pos + 2]
-                    pos += 3
+                    if lm.has_param_ecc:
+                        param: Tensor | Stored = Stored(flat_args[pos], flat_args[pos + 1])
+                        pos += 2
+                    else:
+                        param = flat_args[pos]
+                        pos += 1
+                    grad, step = flat_args[pos], flat_args[pos + 1]
+                    pos += 2
+                    if first_step is None:
+                        first_step = step
                     if lm.same_clock:
-                        clock = step
+                        clock = first_step if gp.shared_clock else step
                     else:
                         clock = flat_args[pos]
                         pos += 1
@@ -1075,7 +1467,21 @@ class Optimizer(torch.optim.Optimizer):
                             pos += 1
                     else:
                         extra_stats = _EMPTY_STATS
-                    leaves.append(Leaf(param, grad, step, clock, lm.mesh_group, lm.size, lm.offset, False, extra_stats))
+                    leaves.append(
+                        Leaf(
+                            param,
+                            grad,
+                            step,
+                            clock,
+                            lm.mesh_groups,
+                            lm.size,
+                            lm.offset,
+                            False,
+                            extra_stats,
+                            lm.dim0_group,
+                            lm.shape,
+                        )
+                    )
                 states = []
                 for leaf_layout in gp.state_layout:
                     leaf_states = []
@@ -1091,60 +1497,136 @@ class Optimizer(torch.optim.Optimizer):
                         leaf_states.append(st)
                     states.append(leaf_states)
 
+                bucket_salts: list[Tensor | None] = []
+                for bucket in gp.buckets:
+                    if len(bucket) > 1:
+                        bucket_salts.append(flat_args[pos])
+                        pos += 1
+                    else:
+                        bucket_salts.append(None)
+
+                for i in range(len(gp.chains)):
+                    leaves[i].step.add_(1)
+
+                # Launch whole-leaf gathers before running local elementwise chains to overlap comm and compute.
+                param_handle = (
+                    gp.parameters.gather_async(
+                        [
+                            leaves[i].param.value if isinstance(leaves[i].param, Stored) else leaves[i].param
+                            for i in gp.reads
+                        ],
+                        gp.param_dtypes,
+                    )
+                    if gp.reads and gp.parameters is not None
+                    else None
+                )
+                param_ecc_handle = (
+                    gp.param_ecc_ex.gather_async(
+                        [leaves[i].param.correction for i in gp.reads_ecc], gp.param_ecc_dtypes
+                    )
+                    if gp.reads_ecc and gp.param_ecc_ex is not None
+                    else None
+                )
+                stat_handles = [
+                    (
+                        sk,
+                        readers,
+                        stat_ex,
+                        stat_ex.gather_async([leaves[i].stats[sk] for i in readers], stat_dtypes),
+                    )
+                    for sk, readers, stat_ex, stat_dtypes in gp.stat_exchanges
+                ]
+                local_grads = [leaves[i].grad for i in gp.active_whole]
+                grad_handle = (
+                    gp.exchange.gather_async(local_grads, gp.grad_dtypes)
+                    if gp.active_whole and gp.exchange is not None
+                    else None
+                )
+
+                for i in range(len(gp.chains)):
+                    if gp.splits[i] == 0 and i not in gp.skip:
+                        lm = gp.leaf_meta[i]
+                        with _rounding_scope(leaves[i].step, lm.offset, lm.size, lm.salt, lm.box_spec):
+                            run_chain(gp.chains[i], promote(leaves[i].grad), leaves[i], states[i], cells, commit=True)
+
+                if grad_handle is None or gp.exchange is None:
+                    continue
+
                 whole_leaves = list(leaves)
-                if gp.reads and gp.parameters is not None:
-                    for i, full in zip(
-                        gp.reads, gp.parameters.gather([rows(leaves[i].param) for i in gp.reads], gp.param_dtypes)
-                    ):
+                full_param_ecc: dict[int, Tensor] = {}
+                if param_ecc_handle is not None and gp.param_ecc_ex is not None:
+                    for i, full_ecc in zip(gp.reads_ecc, gp.param_ecc_ex.finish_gather(param_ecc_handle)):
+                        if full_ecc is not None:
+                            full_param_ecc[i] = full_ecc
+                if param_handle is not None and gp.parameters is not None:
+                    for i, full in zip(gp.reads, gp.parameters.finish_gather(param_handle)):
                         if full is not None:
-                            whole_leaves[i] = whole_leaves[i]._replace(param=full.view(gp.shapes[i]))
-                for sk, readers, stat_ex, stat_dtypes in gp.stat_exchanges:
-                    for i, full in zip(
-                        readers, stat_ex.gather([rows(leaves[i].stats[sk]) for i in readers], stat_dtypes)
-                    ):
+                            whole_leaves[i] = whole_leaves[i]._replace(
+                                param=Stored(full, full_param_ecc[i]) if i in full_param_ecc else full
+                            )
+                for sk, readers, stat_ex, sh in stat_handles:
+                    for i, full in zip(readers, stat_ex.finish_gather(sh)):
                         if full is not None:
                             updated = dict(whole_leaves[i].stats)
-                            updated[sk] = full.view(gp.shapes[i])
+                            updated[sk] = full
                             whole_leaves[i] = whole_leaves[i]._replace(stats=updated)
-                whole_set = set(gp.whole)
-                for i in range(len(gp.chains)):
-                    if i not in whole_set:
-                        leaves[i].step.add_(1)
-                        if i not in gp.skip:
-                            chain_step(gp.chains[i], leaves[i], states[i], cells)
-                if not gp.whole or gp.exchange is None:
-                    continue
-                for i in gp.whole:
-                    leaves[i].step.add_(1)
-                flats = [rows(leaves[i].grad) for i in gp.whole]
-                gathered = gp.exchange.gather(flats, gp.grad_dtypes)
-                updates: list[Tensor | None] = [None] * len(gp.whole)
-                for pos_idx, i in enumerate(gp.whole):
-                    full = gathered[pos_idx]
-                    if full is not None and i in gp.skip:
-                        updates[pos_idx] = torch.zeros(full.shape, dtype=gp.update_dtypes[pos_idx], device=full.device)
-                for bucket in gp.buckets:
+
+                gathered = gp.exchange.finish_gather(grad_handle)
+                updates: list[Tensor | None] = [None] * len(gp.active_whole)
+                reads_set = set(gp.reads)
+                for b_idx, bucket in enumerate(gp.buckets):
                     if len(bucket) == 1:
                         pos_idx = bucket[0]
-                        i = gp.whole[pos_idx]
+                        i = gp.active_whole[pos_idx]
+                        split = gp.splits[i]
                         full = gathered[pos_idx]
-                        leaf = whole_leaves[i]._replace(grad=full.view(gp.shapes[i]))
-                        update = chain_update(gp.chains[i], leaf, states[i], cells)
-                        updates[pos_idx] = (leaf.param if update is None else update).reshape(full.shape)
+                        leaf = whole_leaves[i]._replace(grad=full, group=(), dim0_group=None, offset=0)
+                        has_ecc = gp.leaf_meta[i].has_param_ecc
+                        commit_here = gp.whole_commits[pos_idx] and split == len(gp.chains[i]) and not has_ecc
+                        if gp.whole_commits[pos_idx] and i not in reads_set:
+                            p_dt = leaf.param.dtype if commit_here else wide(leaf.param.dtype)
+                            leaf = leaf._replace(param=torch.empty(gp.shapes[i], dtype=p_dt, device=full.device))
+                        with _rounding_scope(leaf.step, 0, leaf.size, gp.leaf_meta[i].salt):
+                            out = run_chain(
+                                gp.chains[i][:split],
+                                promote(leaf.grad),
+                                leaf,
+                                states[i][:split],
+                                cells,
+                                commit=commit_here,
+                            )
+                        res = (
+                            (promote(leaf.param) if isinstance(leaf.param, Stored) else leaf.param)
+                            if out is None
+                            else out
+                        )
+                        updates[pos_idx] = res.view(gp.shapes[i])
                         continue
-                    idxs = [gp.whole[p_idx] for p_idx in bucket]
+                    idxs = [gp.active_whole[p_idx] for p_idx in bucket]
                     i0 = idxs[0]
+                    split = gp.splits[i0]
                     shape = gp.shapes[i0]
-                    chain = gp.chains[i0]
-                    full_grad = torch.stack([gathered[p_idx].view(shape) for p_idx in bucket])
-                    full_param = (
-                        torch.stack([whole_leaves[i].param for i in idxs])
-                        if any(fn.parameter for fn in chain)
-                        else whole_leaves[i0].param
-                    )
+                    whole_chain = gp.chains[i0][:split]
+                    has_ecc = gp.leaf_meta[i0].has_param_ecc
+                    commit_here = gp.whole_commits[bucket[0]] and split == len(gp.chains[i0]) and not has_ecc
+                    full_grad = torch.stack([gathered[p_idx] for p_idx in bucket])
+                    if i0 in reads_set:
+                        if has_ecc:
+                            full_param: Tensor | Stored = Stored(
+                                torch.stack([whole_leaves[i].param.value for i in idxs]),
+                                torch.stack([whole_leaves[i].param.correction for i in idxs]),
+                            )
+                        else:
+                            full_param = torch.stack([whole_leaves[i].param for i in idxs])
+                    elif gp.whole_commits[bucket[0]]:
+                        p_dt = whole_leaves[i0].param.dtype if commit_here else wide(whole_leaves[i0].param.dtype)
+                        full_param = torch.empty((len(idxs), *shape), dtype=p_dt, device=full_grad.device)
+                    else:
+                        full_param = whole_leaves[i0].param
+                    w_stat_keys = gp.whole_stat_keys[bucket[0]]
                     batched_stats: Mapping[StatKey, Tensor] = (
-                        {sk: torch.stack([whole_leaves[i].stats[sk] for i in idxs]) for sk in whole_leaves[i0].stats}
-                        if whole_leaves[i0].stats
+                        {sk: torch.stack([whole_leaves[i].stats[sk] for i in idxs]) for sk in w_stat_keys}
+                        if w_stat_keys
                         else _EMPTY_STATS
                     )
                     batched_leaf = Leaf(
@@ -1152,42 +1634,63 @@ class Optimizer(torch.optim.Optimizer):
                         full_grad,
                         torch.stack([whole_leaves[i].step for i in idxs]),
                         torch.stack([whole_leaves[i].clock for i in idxs]),
-                        None,
+                        (),
                         whole_leaves[i0].size,
                         0,
                         True,
                         batched_stats,
+                        None,
+                        shape,
                     )
                     batched_states = []
-                    entries = []
-                    for t_idx in range(len(chain)):
+                    batch_entries: list[_BatchEntry] = []
+                    for t_idx in range(split):
                         b_st = {}
                         for k in states[i0][t_idx]:
-                            orig = [states[i][t_idx][k] for i in idxs]
-                            if isinstance(orig[0], Stored):
-                                buf: Tensor | Stored = Stored(
-                                    torch.stack([o.value for o in orig]),
-                                    torch.stack([o.correction for o in orig]),
-                                )
-                            else:
-                                buf = torch.stack(orig)
-                            entry = _BatchEntry(buf)
+                            entry = _BatchEntry([states[i][t_idx][k] for i in idxs])
                             b_st[k] = entry
-                            entries.append((orig, entry))
+                            batch_entries.append(entry)
                         batched_states.append(b_st)
-                    update = chain_update(chain, batched_leaf, batched_states, cells)
-                    for orig, entry in entries:
-                        if entry.dirty:
-                            _copy_batch_back(orig, entry.buf)
-                    out_batch = batched_leaf.param if update is None else update
+                    with _rounding_scope(batched_leaf.step, 0, batched_leaf.size, bucket_salts[b_idx]):  # type: ignore[arg-type]
+                        out = run_chain(
+                            whole_chain,
+                            promote(full_grad),
+                            batched_leaf,
+                            batched_states,
+                            cells,
+                            commit=commit_here,
+                        )
+                    _flush_batch(batch_entries)
+                    out_batch = (
+                        (promote(batched_leaf.param) if isinstance(batched_leaf.param, Stored) else batched_leaf.param)
+                        if out is None
+                        else out
+                    )
                     for k, p_idx in enumerate(bucket):
-                        updates[p_idx] = out_batch[k].reshape(gathered[p_idx].shape)
-                for i, shard in zip(gp.whole, gp.exchange.scatter(updates, flats, gp.update_dtypes)):
-                    if i not in gp.skip:
-                        if gp.chains[i][-1].applies:
-                            store(leaves[i].param, shard.view_as(leaves[i].param))
+                        updates[p_idx] = out_batch[k].view(shape)
+
+                for pos_idx, (i, shard) in enumerate(
+                    zip(gp.active_whole, gp.exchange.scatter(updates, local_grads, gp.update_dtypes))
+                ):
+                    split = gp.splits[i]
+                    tail = gp.chains[i][split:]
+                    lm = gp.leaf_meta[i]
+                    lp_raw = leaves[i].param.value if isinstance(leaves[i].param, Stored) else leaves[i].param
+                    val = shard.view_as(lp_raw)
+                    if gp.whole_commits[pos_idx] and not tail:
+                        if lm.has_param_ecc:
+                            with _rounding_scope(leaves[i].step, lm.offset, lm.size, lm.salt, lm.box_spec):
+                                store(leaves[i].param, val)
                         else:
-                            apply(leaves[i], shard.view_as(leaves[i].param), cells)
+                            lp_raw.copy_(val)
+                    elif gp.whole_commits[pos_idx]:
+                        with _rounding_scope(leaves[i].step, lm.offset, lm.size, lm.salt, lm.box_spec):
+                            run_chain(
+                                tail, None, leaves[i], states[i][split:], cells, commit=True, initial_p=promote(val)
+                            )
+                    else:
+                        with _rounding_scope(leaves[i].step, lm.offset, lm.size, lm.salt, lm.box_spec):
+                            run_chain(tail, promote(val), leaves[i], states[i][split:], cells, commit=True)
 
         compiled = compile_step(run, combo=self.combo_kernels)
         self._compiled[key] = compiled
@@ -1247,27 +1750,41 @@ class Optimizer(torch.optim.Optimizer):
         """Initialize state for uninitialized leaves: whole leaves from gathered parameter and gradient
         on their owner, elementwise leaves from their local shard. `grads=None` uses zero gradients
         without compiling or modifying parameters (for `init_state`)."""
-        fresh = [i for i in range(len(params)) if not self.state[params[i]]]
+        if grads is None:
+            fresh = [i for i in range(len(params)) if not self.state[params[i]]]
+        else:
+            fresh = [i for i in range(len(params)) if not self.state[params[i]] or id(params[i]) in self._unseeded]
         if not fresh:
             return fresh
         fresh_whole = [i for i in fresh if i in whole]
+        grad_key = resolve_stat_key(group.get("gradient"))
         if fresh_whole:
             sub = self._exchange(group, [params[i] for i in fresh_whole])
-            param_flats = [rows(local(params[i])) for i in fresh_whole]
+            param_locals = [local(params[i]) for i in fresh_whole]
             if grads is None:
-                grad_flats = [torch.zeros_like(f) for f in param_flats]
+                grad_locals = [torch.zeros_like(f) for f in param_locals]
                 grad_dtypes = [params[i].dtype for i in fresh_whole]
             else:
-                grad_flats = [rows(grads[i]) for i in fresh_whole]
-                grad_dtypes = [g.dtype for g in grad_flats]
+                grad_locals = [grads[i] for i in fresh_whole]
+                grad_dtypes = [g.dtype for g in grad_locals]
             param_dtypes = [params[i].dtype for i in fresh_whole]
-            fulls = sub.gather(param_flats, param_dtypes)
-            full_grads = sub.gather(grad_flats, grad_dtypes)
+            fulls = sub.gather(param_locals, param_dtypes)
+            full_grads = sub.gather(grad_locals, grad_dtypes)
             for i, full_param, full_grad in zip(fresh_whole, fulls, full_grads):
-                shape, owned = tuple(params[i].shape), full_param is not None
-                full_param, full_grad = (full_param.view(shape), full_grad.view(shape)) if owned else (None, None)
-                self.state[params[i]].update(self._init(params[i], group, chains[i], full_param, full_grad, owned))
-        grad_key = resolve_stat_key(group.get("gradient"))
+                owned = full_param is not None
+                local_src = (
+                    torch.zeros_like(params[i])
+                    if grads is None
+                    else (params[i].grad if grad_key is None else getattr(params[i], grad_key.name))
+                )
+                st = self.state[params[i]]
+                st.clear()
+                st.update(self._init(params[i], group, chains[i], full_param, full_grad, owned, local_grad=local_src))
+                if grads is None:
+                    if any(fn.seeds for fn in chains[i]):
+                        self._unseeded.add(id(params[i]))
+                else:
+                    self._unseeded.discard(id(params[i]))
         for i in fresh:
             if i not in whole:
                 source = (
@@ -1275,7 +1792,14 @@ class Optimizer(torch.optim.Optimizer):
                     if grads is None
                     else (params[i].grad if grad_key is None else getattr(params[i], grad_key.name))
                 )
-                self.state[params[i]].update(self._init(params[i], group, chains[i], params[i], source, True))
+                st = self.state[params[i]]
+                st.clear()
+                st.update(self._init(params[i], group, chains[i], params[i], source, True, local_grad=source))
+                if grads is None:
+                    if any(fn.seeds for fn in chains[i]):
+                        self._unseeded.add(id(params[i]))
+                else:
+                    self._unseeded.discard(id(params[i]))
         return fresh
 
     @torch.no_grad()
@@ -1293,112 +1817,26 @@ class Optimizer(torch.optim.Optimizer):
             self._seed_params(group, params, chains, whole, grads=None)
         self._clear_fast_grads()
 
-    @torch.no_grad()
-    def summary(
-        self, shapes: Sequence[tuple[int, ...]] | Mapping[int, tuple[int, ...]] | None = None
-    ) -> ExecutionSummary:
-        """Zero-GPU-memory execution and persistent-state summary traced on `meta` tensors.
-        `estimated_workspace_bytes` is an analytical estimate; `persistent_state_bytes` matches exact
-        per-rank allocated `state[p]` bytes."""
-        routes: dict[int, str] = {}
-        owner_map: dict[int, int] = {}
-        per_param_bytes: list[int] = []
-        required_stats: set[StatKey] = set()
-        whole_count = 0
-        elem_count = 0
-        peak_workspace = 0
-        local_rank = rank()
-        p_idx = 0
-        for group in self.param_groups:
-            gcopy = dict(group)
-            self.prepare(gcopy)
-            grad_key = resolve_stat_key(gcopy.get("gradient"))
-            if grad_key is not None:
-                required_stats.add(grad_key)
-            for param in group["params"]:
-                if isinstance(shapes, Mapping):
-                    full_shape = tuple(shapes.get(p_idx, param.shape))
-                    local_shape = full_shape
-                elif shapes is not None:
-                    full_shape = tuple(shapes[p_idx])
-                    local_shape = full_shape
-                else:
-                    full_shape = tuple(param.shape)
-                    local_shape = tuple(local(param).shape)
-                p_idx += 1
-                name = self.route(param, group)
-                chain = self.chains[name]
-                routes[id(param)] = name
-                required_stats.update(self._chain_reads(chain, gcopy))
-                is_whole = any(fn.whole for fn in chain)
-                owned = (
-                    (self._owners.get(id(param), local_rank) == local_rank)
-                    if (is_whole and self._sharding_mode != "replicated")
-                    else True
-                )
-                if is_whole:
-                    whole_count += 1
-                    owner_map[id(param)] = (
-                        self._owners.get(id(param), local_rank) if self._sharding_mode != "replicated" else local_rank
-                    )
-                else:
-                    elem_count += 1
-                meta_local = torch.empty(local_shape, dtype=param.dtype, device="meta")
-                meta_full = torch.empty(full_shape, dtype=param.dtype, device="meta")
-                target = meta_full if is_whole else meta_local
-                st = self._init(meta_local, gcopy, chain, target, target, owned)
-                nbytes = sum(t.numel() * t.element_size() for t in st.values())
-                per_param_bytes.append(nbytes)
-                ws = 0
-                if owned:
-                    wide_el = torch.empty((), dtype=wide(param.dtype), device="meta").element_size()
-                    ws = math.prod(full_shape if is_whole else local_shape) * wide_el * 2
-                    if is_whole:
-                        key_maps = chain_storage_keys(chain, gcopy, target)
-                        wide_storage: set[str] = set()
-                        for fn, key_map in zip(chain, key_maps):
-                            logical_wide = wide_of(fn, gcopy, target)
-                            for logical_key, storage_key in key_map:
-                                if logical_key in logical_wide:
-                                    wide_storage.add(storage_key)
-                            if fn.workspace is not None:
-                                fn_state = {
-                                    logical_key: st[storage_key]
-                                    for logical_key, storage_key in key_map
-                                    if storage_key in st
-                                }
-                                ws = max(ws, int(fn.workspace(full_shape, fn_state, gcopy)))
-                        for k, t in st.items():
-                            if k in wide_storage:
-                                ws = max(ws, t.numel() * t.element_size() * 4)
-                peak_workspace = max(peak_workspace, ws)
-        return ExecutionSummary(
-            routes=routes,
-            owners=owner_map,
-            owner_loads=tuple(self._loads),
-            persistent_state_bytes=sum(per_param_bytes),
-            per_param_state_bytes=tuple(per_param_bytes),
-            estimated_workspace_bytes=peak_workspace,
-            required_stats=tuple(sorted(required_stats, key=lambda k: k.name)),
-            whole_leaf_count=whole_count,
-            elementwise_leaf_count=elem_count,
-            compile_mode=MODE,
-        )
-
-    def _shard_info(self, param: Tensor) -> tuple[str | None, int]:
+    def _shard_info(
+        self, param: Tensor
+    ) -> tuple[tuple[str, ...], str | None, int, tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None]:
         info = self._shard_meta.get(id(param))
         if info is not None:
             return info
-        mesh_group, offset = None, 0
+        mesh_groups: tuple[str, ...] = ()
+        dim0_group: str | None = None
+        offset = 0
+        box_spec: tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None = None
         if isinstance(param, DTensor):
-            dim = next((d for d, placement in enumerate(param.placements) if isinstance(placement, Shard)), None)
-            if dim is not None:
-                mesh_group = param.device_mesh.get_group(dim).group_name
-                chunk = math.ceil(param.shape[0] / param.device_mesh.size(dim))
-                offset = min(param.shape[0], param.device_mesh.get_coordinate()[dim] * chunk) * math.prod(
-                    param.shape[1:]
-                )
-        info = self._shard_meta[id(param)] = (mesh_group, offset)
+            lay = layout(param)
+            mesh_groups = lay.shard_groups
+            dim0_group = lay.dim0_group
+            c_off = lay.contiguous_offset
+            if c_off is not None:
+                offset = c_off
+            else:
+                box_spec = (lay.shape, lay.local_box, math.prod(b - a for a, b in lay.local_box))
+        info = self._shard_meta[id(param)] = (mesh_groups, dim0_group, offset, box_spec)
         return info
 
     @torch.no_grad()
@@ -1517,35 +1955,81 @@ class Optimizer(torch.optim.Optimizer):
                 self.advance(group)
                 if needs_refresh:
                     values = self.hyper(group, narrow_wide)
-            whole = tuple(i for i, chain in enumerate(chains) if any(fn.whole for fn in chain))
-            ex_id, exchange = self._exchange_entry(group, [active[i] for i in whole]) if whole else (0, None)
+            splits = tuple(_whole_split(chain) for chain in chains)
+            whole = tuple(i for i, split in enumerate(splits) if split > 0)
             grad_key = resolve_stat_key(group.get("gradient"))
             grad_attr = "grad" if grad_key is None else grad_key.name
             live_grads = [self.gradient(param, group) for param in active]
             fresh = self._seed_params(group, active, chains, whole, grads=live_grads)
+            gid = id(group)
+            if len(active) != len(group["params"]) or (fresh and group.get("step", 0) > 1):
+                self._synced_groups[gid] = False
+            shared_clock = bool(
+                self._synced_groups.get(gid, False) and type(self).clock is Optimizer.clock and len(active) > 1
+            )
             skip = frozenset(i for i in fresh if any(fn.seeds for fn in chains[i]))
+            active_whole = tuple(i for i in whole if i not in skip)
+            ex_id, exchange = (
+                self._exchange_entry(group, [active[i] for i in active_whole]) if active_whole else (0, None)
+            )
+            whole_commits = tuple(any(fn.applies or fn.retract for fn in chains[i][: splits[i]]) for i in active_whole)
+            whole_stat_keys_per = tuple(
+                tuple(sorted(self._chain_reads(chains[i][: splits[i]], group), key=lambda sk: sk.name))
+                for i in active_whole
+            )
             constants = self.constants(group)
             cell_map = {**self._cells_for(index, group, device, values), **constants}
             cell_names = tuple(cell_map)
             flat_args.extend(cell_map.values())
+            param_pos = {id(p): p_pos for p_pos, p in enumerate(group["params"])}
             leaves = []
             leaf_meta = []
             grad_slots_by_id: dict[int, int] = {}
             stat_slots_by_id: dict[int, tuple[tuple[str, int, tuple[Any, ...]], ...]] = {}
+            mw = _normalize_master_weights(group.get("master_weights", False))
+            group["master_weights"] = mw
             for i, param in enumerate(active):
-                mesh_group, offset = self._shard_info(param)
-                step_t = self.state[param]["step"]
+                mesh_groups, dim0_group, offset, box_spec = self._shard_info(param)
+                st_p = self.state[param]
+                if mw is not None:
+                    if param.dtype is torch.float16:
+                        raise ValueError(
+                            f"master_weights={mw!r} is only supported for bfloat16 parameters (got torch.float16)"
+                        )
+                    if param.dtype is torch.bfloat16 and (
+                        "param.ecc" not in st_p or st_p["param.ecc"].dtype is not MASTER_WEIGHTS[mw]
+                    ):
+                        st_p["param.ecc"] = torch.zeros_like(param, dtype=MASTER_WEIGHTS[mw])
+                has_param_ecc = mw is not None and "param.ecc" in st_p
+                step_t = st_p["step"]
                 lp = local(param)
                 lg = live_grads[i]
                 clock_t = self.clock(param, group, step_t, cell_map)
                 same_clock = clock_t is step_t
                 extra_keys = tuple(sorted(self._chain_reads(chains[i], group), key=lambda sk: sk.name))
-                leaves.append((lp, lg, step_t, clock_t, mesh_group, param.numel(), offset))
-                leaf_meta.append(_LeafMeta(same_clock, extra_keys, mesh_group, param.numel(), offset))
-                grad_slot = len(flat_args) + 1
+                salt = index * 1_000_003 + param_pos[id(param)] + 1
+                leaves.append((lp, lg, step_t, clock_t, mesh_groups, param.numel(), offset))
+                leaf_meta.append(
+                    _LeafMeta(
+                        same_clock,
+                        has_param_ecc,
+                        extra_keys,
+                        mesh_groups,
+                        dim0_group,
+                        tuple(param.shape),
+                        param.numel(),
+                        offset,
+                        box_spec,
+                        salt,
+                    )
+                )
+                flat_args.append(lp)
+                if has_param_ecc:
+                    flat_args.append(local(st_p["param.ecc"]))
+                grad_slot = len(flat_args)
                 grad_slots_by_id[id(param)] = grad_slot
                 c_clear_slots.append(grad_slot)
-                flat_args.extend((lp, lg, step_t))
+                flat_args.extend((lg, step_t))
                 if not same_clock:
                     flat_args.append(clock_t)
                 st_slots: list[tuple[str, int, tuple[Any, ...]]] = []
@@ -1590,59 +2074,90 @@ class Optimizer(torch.optim.Optimizer):
                     shapes[i],
                     tuple(leaf[0].shape),
                     leaf[0].dtype,
+                    self.state[active[i]]["param.ecc"].dtype if leaf_meta[i].has_param_ecc else None,
                     leaf[1].dtype,
                     stat_sigs[i],
                     leaf[4],
-                    leaf[6] if leaf[4] is not None else 0,
+                    leaf_meta[i].dim0_group,
+                    leaf[6] if leaf[4] else 0,
+                    leaf_meta[i].box_spec,
+                    leaf_meta[i].salt,
                 )
                 for i, leaf in enumerate(leaves)
             )
-            # Group owned, non-skipped, batchable whole leaves by identical shape, chain, dtypes, stats, and state layout.
+            # Group owned, active, batchable whole-leaf prefixes by identical shape, prefix chain, dtypes, stats, and state layout.
             buckets_map: dict[Any, list[int]] = {}
             buckets: list[tuple[int, ...]] = []
             local_rank = rank()
-            for pos_idx, i in enumerate(whole):
+            for pos_idx, i in enumerate(active_whole):
                 if (
                     exchange is not None
                     and self._sharding_mode != "replicated"
                     and self._owners[id(active[i])] != local_rank
                 ):
                     continue
-                if i in skip:
-                    continue
-                chain = chains[i]
-                if not all(fn.batchable for fn in chain):
+                split = splits[i]
+                whole_chain = chains[i][:split]
+                if not all(fn.batchable for fn in whole_chain):
                     buckets.append((pos_idx,))
                     continue
+                whole_reads_keys = self._chain_reads(whole_chain, group)
+                w_stat_sig = tuple(sig for sig in stat_sigs[i] if sig[0] in whole_reads_keys)
                 b_key = (
                     names[i],
+                    split,
+                    whole_commits[pos_idx],
+                    split == len(chains[i]),
                     shapes[i],
                     leaves[i][0].dtype,
+                    self.state[active[i]]["param.ecc"].dtype if leaf_meta[i].has_param_ecc else None,
                     leaves[i][1].dtype,
-                    stat_sigs[i],
-                    state_layout[i],
+                    w_stat_sig,
+                    state_layout[i][:split],
                 )
                 buckets_map.setdefault(b_key, []).append(pos_idx)
             for group_pos in buckets_map.values():
                 buckets.append(tuple(group_pos))
             buckets_t = tuple(buckets)
-            reads = tuple(i for i in whole if any(fn.parameter for fn in chains[i]))
+            for bucket in buckets_t:
+                if len(bucket) > 1:
+                    flat_args.append(
+                        torch.tensor(
+                            [leaf_meta[active_whole[p_idx]].salt for p_idx in bucket],
+                            dtype=torch.int64,
+                            device=device,
+                        )
+                    )
+            reads = tuple(i for i in active_whole if any(parameter_of(fn, group) for fn in chains[i][: splits[i]]))
             param_ex_id, parameters = self._exchange_entry(group, [active[i] for i in reads]) if reads else (0, None)
+            reads_ecc = tuple(i for i in reads if leaf_meta[i].has_param_ecc)
+            param_ecc_ex_id, param_ecc_ex = (
+                self._exchange_entry(group, [active[i] for i in reads_ecc]) if reads_ecc else (0, None)
+            )
+            param_ecc_dtypes = tuple(local(self.state[active[i]]["param.ecc"]).dtype for i in reads_ecc)
             whole_stat_keys = sorted(
-                {sk for i in whole for sk in leaf_meta[i].stat_keys if sk.sharded}, key=lambda sk: sk.name
+                {sk for i in active_whole for sk in self._chain_reads(chains[i][: splits[i]], group) if sk.sharded},
+                key=lambda sk: sk.name,
             )
             stat_exchanges = []
             stat_ex_ids = []
             for sk in whole_stat_keys:
-                readers = tuple(i for i in whole if sk in leaf_meta[i].stat_keys)
+                readers = tuple(i for i in active_whole if sk in self._chain_reads(chains[i][: splits[i]], group))
                 s_ex_id, s_ex = self._exchange_entry(group, [active[i] for i in readers])
                 s_dtypes = tuple(local(getattr(active[i], sk.name)).dtype for i in readers)
                 stat_exchanges.append((sk, readers, s_ex, s_dtypes))
                 stat_ex_ids.append((sk.name, s_ex_id, s_dtypes))
-            grad_dtypes = tuple(leaves[i][1].dtype for i in whole)
+            grad_dtypes = tuple(leaves[i][1].dtype for i in active_whole)
             param_dtypes = tuple(leaves[i][0].dtype for i in reads)
             update_dtypes = tuple(
-                leaves[i][0].dtype if chains[i][-1].applies else wide(leaves[i][1].dtype) for i in whole
+                (
+                    leaves[i][0].dtype
+                    if (splits[i] == len(chains[i]) and not leaf_meta[i].has_param_ecc)
+                    else wide(leaves[i][0].dtype)
+                )
+                if whole_commits[pos_idx]
+                else wide(leaves[i][1].dtype)
+                for pos_idx, i in enumerate(active_whole)
             )
             opts = tuple((name, group.get(name)) for name in self.options)
             key = (
@@ -1650,8 +2165,11 @@ class Optimizer(torch.optim.Optimizer):
                 opts,
                 tuple(sorted(constants.items())),
                 tuple(sorted(skip)),
+                shared_clock,
                 ex_id,
                 param_ex_id,
+                param_ecc_ex_id,
+                param_ecc_dtypes,
                 tuple(stat_ex_ids),
                 signature,
                 cell_names,
@@ -1662,17 +2180,25 @@ class Optimizer(torch.optim.Optimizer):
             plan.append(
                 _GroupPlan(
                     chains=chains,
+                    splits=splits,
                     shapes=shapes,
                     whole=whole,
+                    active_whole=active_whole,
+                    whole_commits=whole_commits,
+                    whole_stat_keys=whole_stat_keys_per,
                     skip=skip,
                     exchange=exchange,
                     reads=reads,
                     parameters=parameters,
+                    reads_ecc=reads_ecc,
+                    param_ecc_ex=param_ecc_ex,
+                    param_ecc_dtypes=param_ecc_dtypes,
                     stat_exchanges=tuple(stat_exchanges),
                     grad_dtypes=grad_dtypes,
                     param_dtypes=param_dtypes,
                     update_dtypes=update_dtypes,
                     cell_names=cell_names,
+                    shared_clock=shared_clock,
                     leaf_meta=tuple(leaf_meta),
                     state_layout=tuple(state_layout),
                     buckets=buckets_t,
@@ -1726,18 +2252,110 @@ class Optimizer(torch.optim.Optimizer):
         return loss
 
 
+SAMNormalizer = Literal["global", "leaf", "rms"] | Callable[..., Any] | None
+
+
 def _perturb(
-    groups: Sequence[tuple[Sequence[tuple[Tensor, Tensor]], Tensor]], adaptive: Sequence[bool]
+    groups: Sequence[tuple[Sequence[tuple[Tensor, Tensor, tuple[str, ...], int]], Tensor]],
+    adaptive: Sequence[bool],
+    normalizer: SAMNormalizer,
+    eps_val: float,
 ) -> list[Tensor]:
-    """Every leaf saved, then moved by `ball` times its gradient, times the squared leaf where adaptive."""
-    saved = []
+    """Save every active leaf, then apply the SAM/ASAM perturbation under the chosen normalizer:
+    `"global"` (exact max-scaled cross-shard L2 norm across all active leaves), `"leaf"` (per-leaf
+    L2 norm), `"rms"` (per-leaf RMS norm), `None` (unnormalized `ball * dir`), or a custom callable
+    `normalizer(entries, eps) -> Sequence[Tensor]`."""
+    saved: list[Tensor] = []
+    entries: list[tuple[Tensor, Tensor, Tensor, Tensor, Leaf, Tensor, bool]] = []
     for (leaves, ball), squared in zip(groups, adaptive):
-        for param, grad in leaves:
+        for param, grad, mesh_groups, size in leaves:
             saved.append(param.clone())
-            p = promote(param)
-            g = promote(grad)
-            step = (g * p.square() if squared else g) * ball.to(p.dtype)
-            param.copy_((p + step).to(param.dtype))
+            p, g = promote(param), promote(grad)
+            leaf_ref = Leaf(param, grad, None, None, mesh_groups, size, 0, False, _EMPTY_STATS)
+            entries.append((param, p, g, g * p.square() if squared else g, leaf_ref, ball, squared))
+    if not entries:
+        return saved
+    if callable(normalizer):
+        dirs = normalizer([(p, g, leaf_ref, sq) for _, p, g, _, leaf_ref, _, sq in entries], eps_val)
+        for (param, p, _, _, _, ball, _), direction in zip(entries, dirs, strict=True):
+            param.copy_((p + direction.to(p.dtype) * ball.to(p.dtype)).to(param.dtype))
+        return saved
+    if normalizer is None:
+        for param, p, _, raw_step, _, ball, _ in entries:
+            param.copy_((p + raw_step * ball.to(p.dtype)).to(param.dtype))
+        return saved
+    if normalizer == "global":
+        # Cross-shard global norm of `|p| * g` (ASAM) or `g` (SAM): 1 all-reduce per mesh dim for non-fp64, 2 for fp64.
+        by_group: dict[tuple[str, ...], list[Tensor]] = {}
+        for _, p, g, _, leaf_ref, _, sq in entries:
+            by_group.setdefault(_group_tuple(leaf_ref.group), []).append(g * p.abs() if sq else g)
+        if all(v.dtype is not torch.float64 for vecs in by_group.values() for v in vecs):
+            group_sqs = []
+            for mg, vecs in by_group.items():
+                local_sq = torch.stack([v.to(torch.float64).square().sum() for v in vecs]).sum()
+                group_sqs.append(_reduce_over(local_sq.view(1), "sum", mg)[0] if mg else local_sq)
+            g_norm = torch.stack(group_sqs).sum().sqrt() + eps_val
+        else:
+            dev = entries[0][1].device
+            group_maxes: list[Tensor] = []
+            for mg, vecs in by_group.items():
+                local_max = torch.stack(
+                    [
+                        v.abs().amax().to(torch.float64)
+                        if v.numel()
+                        else torch.zeros((), dtype=torch.float64, device=dev)
+                        for v in vecs
+                    ]
+                ).amax()
+                group_maxes.append(_reduce_over(local_max.view(1), "max", mg)[0] if mg else local_max)
+            top = torch.stack(group_maxes).amax().clamp_min(0.0)
+            top_safe = safe_scale(top)
+            group_sqs = []
+            for mg, vecs in by_group.items():
+                local_sq = torch.stack(
+                    [(v / top_safe.to(v.dtype)).square().sum(dtype=torch.float64) for v in vecs]
+                ).sum()
+                group_sqs.append(_reduce_over(local_sq.view(1), "sum", mg)[0] if mg else local_sq)
+            g_norm = top * torch.stack(group_sqs).sum().sqrt() + eps_val
+        for param, p, _, raw_step, _, ball, _ in entries:
+            param.copy_((p + raw_step * (ball / g_norm).to(p.dtype)).to(param.dtype))
+        return saved
+    # Per-leaf `"leaf"` / `"rms"` norms: pack all leaves per mesh-group tuple into 1 all-reduce per dim (2 for fp64).
+    by_mg: dict[tuple[str, ...], list[tuple[int, Tensor]]] = {}
+    for idx, (_, p, g, _, leaf_ref, _, sq) in enumerate(entries):
+        by_mg.setdefault(_group_tuple(leaf_ref.group), []).append((idx, g * p.abs() if sq else g))
+    dev = entries[0][1].device
+    norms: list[Tensor | None] = [None] * len(entries)
+    for mg, items in by_mg.items():
+        if all(v.dtype is not torch.float64 for _, v in items):
+            sq_vec = torch.stack([v.to(torch.float64).square().sum() for _, v in items])
+            if mg:
+                sq_vec = _reduce_over(sq_vec, "sum", mg)
+            for (idx, v), n_val in zip(items, sq_vec.sqrt().unbind(0)):
+                norms[idx] = n_val.to(v.dtype)
+        else:
+            max_vec = torch.stack(
+                [
+                    v.abs().amax().to(torch.float64) if v.numel() else torch.zeros((), dtype=torch.float64, device=dev)
+                    for _, v in items
+                ]
+            )
+            if mg:
+                max_vec = _reduce_over(max_vec, "max", mg)
+            max_vec = max_vec.clamp_min(0.0)
+            scales = max_vec.unbind(0)
+            sq_vec = torch.stack(
+                [(v / safe_scale(s).to(v.dtype)).square().sum(dtype=torch.float64) for (_, v), s in zip(items, scales)]
+            )
+            if mg:
+                sq_vec = _reduce_over(sq_vec, "sum", mg)
+            for (idx, v), s, sq_val in zip(items, scales, sq_vec.unbind(0)):
+                norms[idx] = (s * sq_val.sqrt()).to(v.dtype)
+    for (param, p, _, raw_step, leaf_ref, ball, _), n in zip(entries, norms):
+        assert n is not None
+        if normalizer == "rms":
+            n = n / math.sqrt(max(leaf_ref.size, 1))
+        param.copy_((p + raw_step * (ball.to(p.dtype) / (n + eps_val))).to(param.dtype))
     return saved
 
 
@@ -1748,52 +2366,89 @@ def _restore(params: Sequence[Tensor], saved: Sequence[Tensor]) -> None:
 
 class SAM(torch.optim.Optimizer):
     """Sharpness-Aware Minimization (ASAM by default): take the gradient at the base point (with
-    backward observations paused), move each leaf `ball` times it (times the squared leaf when
-    `adaptive`), take the gradient there with the closure, restore the saved base point, and let
-    the wrapped optimizer step with that gradient. A closure that raises in its second pass gets
-    the same restore, and its gradient and observations are cleared. The perturbation, the restore
-    and the inner step are one compiled graph each; `ball` travels through a cell, so changing it
-    never recompiles. Checkpoints are the wrapped optimizer's."""
+    backward observations paused), perturb each active leaf by `ball` under `normalizer` (`"global"`
+    for standard global-norm SAM/ASAM, `"leaf"` for per-leaf L2 norm when global norms are
+    unavailable, `"rms"` for per-leaf RMS norm, `None` for unnormalized `ball * dir`, or a custom
+    callable), evaluate the closure at the perturbed point, restore the saved base point, and step
+    the wrapped optimizer. Perturbation, restore, and inner step each compile as one graph; `ball`
+    travels through a 0-d fp64 cell so scheduling it never recompiles."""
 
-    def __init__(self, optimizer: torch.optim.Optimizer, ball: float = 0.1, adaptive: bool = True) -> None:
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        ball: float = 0.1,
+        adaptive: bool = True,
+        normalizer: SAMNormalizer = "global",
+        eps: float = 1e-12,
+    ) -> None:
+        if normalizer is not None and normalizer not in ("global", "leaf", "rms") and not callable(normalizer):
+            raise ValueError(
+                f"invalid SAM normalizer={normalizer!r}; expected 'global', 'leaf', 'rms', None, or callable"
+            )
+        checked("ball", ball, 0.0)
+        checked("eps", eps, 0.0, low_open=True)
         self.optimizer = optimizer
+        self.normalizer = normalizer
+        self.eps = float(eps)
         super().__init__(
             [{"params": group["params"]} for group in optimizer.param_groups],
             dict(ball=float(ball), adaptive=bool(adaptive)),
         )
         self._cells: dict[int, list[Any]] = {}
         self._compiled: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
+        self._shard_meta: dict[int, tuple[tuple[str, ...], int]] = {}
 
-    def _plan(self) -> list[tuple[bool, list[tuple[Tensor, Tensor]], Tensor]]:
-        """Each group's active leaves as (parameter, gradient) on their local shards, with a `ball` cell."""
+    def _sync_groups(self) -> None:
+        while len(self.param_groups) < len(self.optimizer.param_groups):
+            idx = len(self.param_groups)
+            self.add_param_group({"params": self.optimizer.param_groups[idx]["params"]})
+
+    def _leaf_shard(self, param: Tensor) -> tuple[tuple[str, ...], int]:
+        info = self._shard_meta.get(id(param))
+        if info is not None:
+            return info
+        mesh_groups = layout(param).shard_groups if isinstance(param, DTensor) else ()
+        info = self._shard_meta[id(param)] = (mesh_groups, param.numel())
+        return info
+
+    def _plan(self) -> list[tuple[bool, list[tuple[Tensor, Tensor, tuple[str, ...], int]], Tensor]]:
+        """Each group's active leaves as `(local_param, local_grad, mesh_groups, full_numel)`, with a `ball` cell."""
+        self._sync_groups()
         plans = []
         for index, group in enumerate(self.param_groups):
-            leaves = [(local(param), local(param.grad)) for param in group["params"] if param.grad is not None]
+            ball_val = checked("ball", group["ball"], 0.0)
+            leaves = [
+                (local(param), local(param.grad), *self._leaf_shard(param))
+                for param in group["params"]
+                if param.grad is not None
+            ]
             if not leaves:
                 continue
             cell = self._cells.get(index)
             if cell is None or cell[0].device != leaves[0][0].device:
                 cell = self._cells[index] = [torch.zeros((), dtype=torch.float64, device=leaves[0][0].device), None]
-            if cell[1] != group["ball"]:
-                cell[0].fill_(group["ball"])
-                cell[1] = group["ball"]
-            plans.append((group["adaptive"], leaves, cell[0]))
+            if cell[1] != ball_val:
+                cell[0].fill_(ball_val)
+                cell[1] = ball_val
+            plans.append((bool(group["adaptive"]), leaves, cell[0]))
         return plans
 
     def _graph(
         self,
         phase: str,
-        plans: Sequence[tuple[bool, list[tuple[Tensor, Tensor]], Tensor]],
+        plans: Sequence[tuple[bool, list[tuple[Tensor, Tensor, tuple[str, ...], int]], Tensor]],
         body: Callable[..., Any],
         inputs: tuple[Any, ...],
         *extra: Any,
     ) -> Any:
-        """`body(*inputs, *extra)` as one compiled graph, reused while the leaves' shapes and the groups'
+        """`body(*inputs, *extra)` as one compiled graph, reused while shapes, sharding, normalizer, and
         `adaptive` flags hold."""
         shapes = tuple(
-            (squared, tuple((param.shape, param.dtype) for param, _ in leaves)) for squared, leaves, _ in plans
+            (squared, tuple((param.shape, param.dtype, mg, sz) for param, _, mg, sz in leaves))
+            for squared, leaves, _ in plans
         )
-        key = (phase, shapes)
+        norm_key = self.normalizer if not callable(self.normalizer) else id(self.normalizer)
+        key = (phase, norm_key, self.eps, shapes)
         compiled = self._compiled.get(key)
         if compiled is not None:
             self._compiled.move_to_end(key)
@@ -1801,19 +2456,21 @@ class SAM(torch.optim.Optimizer):
         if phase == "perturb":
             meta = []
             for leaves, cell in inputs[0]:
-                meta.append(len(leaves))
+                meta.append([(mg, sz) for _, _, mg, sz in leaves])
                 flat_args.append(cell)
-                for p, g in leaves:
+                for p, g, _, _ in leaves:
                     flat_args.extend((p, g))
             if compiled is None:
 
                 def run(*args: Any) -> Any:
                     pos, groups = 0, []
-                    for count_leaves in meta:
+                    for leaf_specs in meta:
                         cell = args[pos]
                         pos += 1
-                        leaves = [(args[pos + 2 * k], args[pos + 2 * k + 1]) for k in range(count_leaves)]
-                        pos += 2 * count_leaves
+                        leaves = [
+                            (args[pos + 2 * k], args[pos + 2 * k + 1], mg, sz) for k, (mg, sz) in enumerate(leaf_specs)
+                        ]
+                        pos += 2 * len(leaf_specs)
                         groups.append((leaves, cell))
                     return body(groups, *extra)
 
@@ -1833,7 +2490,7 @@ class SAM(torch.optim.Optimizer):
         with pause_observation(), torch.enable_grad():
             closure()
         plans = self._plan()
-        params = [param for _, leaves, _ in plans for param, _ in leaves]
+        params = [param for _, leaves, _ in plans for param, _, _, _ in leaves]
         saved = (
             self._graph(
                 "perturb",
@@ -1841,6 +2498,8 @@ class SAM(torch.optim.Optimizer):
                 _perturb,
                 ([(leaves, cell) for _, leaves, cell in plans],),
                 [squared for squared, _, _ in plans],
+                self.normalizer,
+                self.eps,
             )
             if plans
             else ()
@@ -1871,11 +2530,6 @@ class SAM(torch.optim.Optimizer):
     def init_state(self) -> None:
         if hasattr(self.optimizer, "init_state"):
             self.optimizer.init_state()
-
-    def summary(self, *args: Any, **kwargs: Any) -> Any:
-        if hasattr(self.optimizer, "summary"):
-            return self.optimizer.summary(*args, **kwargs)
-        raise AttributeError(f"{type(self.optimizer).__name__} does not implement summary()")
 
     def train(self, mode: bool = True) -> "SAM":
         if hasattr(self.optimizer, "train"):
@@ -1926,34 +2580,6 @@ class SplitOpt(torch.optim.Optimizer):
             if hasattr(optimizer, "init_state"):
                 optimizer.init_state()
 
-    def summary(self, *args: Any, **kwargs: Any) -> ExecutionSummary:
-        parts = [opt.summary(*args, **kwargs) for opt in self.optimizers]
-        routes: dict[int, str] = {}
-        owners: dict[int, int] = {}
-        per_param: list[int] = []
-        req: set[StatKey] = set()
-        n_loads = max(len(s.owner_loads) for s in parts)
-        loads = [0] * n_loads
-        for s in parts:
-            routes.update(s.routes)
-            owners.update(s.owners)
-            per_param.extend(s.per_param_state_bytes)
-            req.update(s.required_stats)
-            for i, load in enumerate(s.owner_loads):
-                loads[i] += load
-        return ExecutionSummary(
-            routes=routes,
-            owners=owners,
-            owner_loads=tuple(loads),
-            persistent_state_bytes=sum(s.persistent_state_bytes for s in parts),
-            per_param_state_bytes=tuple(per_param),
-            estimated_workspace_bytes=max(s.estimated_workspace_bytes for s in parts),
-            required_stats=tuple(sorted(req, key=lambda k: k.name)),
-            whole_leaf_count=sum(s.whole_leaf_count for s in parts),
-            elementwise_leaf_count=sum(s.elementwise_leaf_count for s in parts),
-            compile_mode=MODE,
-        )
-
     def train(self, mode: bool = True) -> "SplitOpt":
         for optimizer in self.optimizers:
             if hasattr(optimizer, "train"):
@@ -1962,3 +2588,205 @@ class SplitOpt(torch.optim.Optimizer):
 
     def eval(self) -> "SplitOpt":
         return self.train(False)
+
+
+class BackwardStepHandle:
+    """Removable handle returned by `step_in_backward(optimizer)` that updates each compatible
+    elementwise parameter as soon as its gradient finishes accumulating in backward and frees
+    `param.grad` immediately."""
+
+    def __init__(self, optimizer: Optimizer) -> None:
+        if not isinstance(optimizer, Optimizer):
+            raise ValueError(f"step_in_backward requires a HeavyBall Optimizer, got {type(optimizer).__name__}")
+        if type(optimizer).clock is not Optimizer.clock or type(optimizer).advance is not Optimizer.advance:
+            raise ValueError(
+                f"step_in_backward does not support group-clock/modal optimizer {type(optimizer).__name__}"
+            )
+        self.optimizer = optimizer
+        self._compiled: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
+        self._salts: dict[int, Tensor] = {}
+        self.handles: list[Any] = []
+        for g_idx, group in enumerate(optimizer.param_groups):
+            if resolve_stat_key(group.get("gradient")) is not None:
+                raise ValueError("step_in_backward does not support custom backward-stat gradients")
+            if optimizer._group_needs_refresh(group):
+                raise ValueError(
+                    f"step_in_backward does not support step-dependent group schedules on {type(optimizer).__name__}"
+                )
+            for p_pos, param in enumerate(group["params"]):
+                name = optimizer.route(param, group)
+                chain = optimizer.chains[name]
+                if _whole_split(chain) > 0:
+                    raise ValueError(
+                        f"step_in_backward does not support whole-leaf matrix transform chain {name!r} "
+                        f"on {type(optimizer).__name__}"
+                    )
+                if any(fn.seeds for fn in chain) or optimizer._chain_reads(chain, group):
+                    raise ValueError(
+                        f"step_in_backward does not support seeding or backward-stat reads on {type(optimizer).__name__}"
+                    )
+                salt_val = g_idx * 1_000_003 + p_pos + 1
+                self.handles.append(param.register_post_accumulate_grad_hook(self._hook(g_idx, group, salt_val)))
+
+    def _compile_leaf(
+        self,
+        key: Any,
+        chain: tuple[Callable[..., Any], ...],
+        cell_names: tuple[str, ...],
+        state_layout: tuple[tuple[tuple[str, bool], ...], ...],
+        has_param_ecc: bool,
+        mesh_groups: tuple[str, ...],
+        dim0_group: str | None,
+        shape: tuple[int, ...],
+        size: int,
+        offset: int,
+        box_spec: tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None,
+    ) -> Callable[..., Any]:
+        compiled = self._compiled.get(key)
+        if compiled is not None:
+            self._compiled.move_to_end(key)
+            return compiled
+
+        def run(*args: Any) -> None:
+            pos = 0
+            cells: dict[str, Any] = {}
+            for name in cell_names:
+                cells[name] = args[pos]
+                pos += 1
+            if has_param_ecc:
+                param_t: Tensor | Stored = Stored(args[pos], args[pos + 1])
+                pos += 2
+            else:
+                param_t = args[pos]
+                pos += 1
+            grad_t, step_t, salt_t = args[pos], args[pos + 1], args[pos + 2]
+            pos += 3
+            leaf_states: list[dict[str, Any]] = []
+            for t_layout in state_layout:
+                st: dict[str, Any] = {}
+                for k, is_stored in t_layout:
+                    if is_stored:
+                        st[k] = Stored(args[pos], args[pos + 1])
+                        pos += 2
+                    else:
+                        st[k] = args[pos]
+                        pos += 1
+                leaf_states.append(st)
+            step_t.add_(1)
+            leaf = Leaf(
+                param_t, grad_t, step_t, step_t, mesh_groups, size, offset, False, _EMPTY_STATS, dim0_group, shape
+            )
+            with _rounding_scope(step_t, offset, size, salt_t, box_spec):
+                run_chain(chain, promote(grad_t), leaf, leaf_states, cells, commit=True)
+
+        compiled = self._compiled[key] = compile_step(run, combo=False)
+        if len(self._compiled) > 64:
+            self._compiled.popitem(last=False)
+        return compiled
+
+    def _hook(self, g_idx: int, group: dict[str, Any], salt_val: int) -> Callable[[Tensor], None]:
+        opt = self.optimizer
+
+        @torch.no_grad()
+        def hook(param: Tensor) -> None:
+            if not self.handles or param.grad is None:
+                return
+            grad = param.grad
+            if grad.shape != param.shape or grad.device != param.device:
+                raise ValueError("gradient shape and device must match the parameter")
+            if isinstance(param, DTensor) and (not isinstance(grad, DTensor) or grad.placements != param.placements):
+                raise ValueError("gradient placements must match the parameter")
+            name = opt.route(param, group)
+            chain = opt.chains[name]
+            mw = _normalize_master_weights(group.get("master_weights", False))
+            group["master_weights"] = mw
+            if not opt.state[param]:
+                opt.state[param].update(opt._init(param, group, chain, param, grad, True, local_grad=grad))
+            st_p = opt.state[param]
+            if (
+                mw is not None
+                and param.dtype is torch.bfloat16
+                and ("param.ecc" not in st_p or st_p["param.ecc"].dtype is not MASTER_WEIGHTS[mw])
+            ):
+                st_p["param.ecc"] = torch.zeros_like(param, dtype=MASTER_WEIGHTS[mw])
+            has_ecc = mw is not None and "param.ecc" in st_p
+            values = opt.hyper(group, wide(param.dtype))
+            consts = opt.constants(group)
+            cell_map = {**opt._cells_for(g_idx, group, param.device, values), **consts}
+            cell_names = tuple(cell_map)
+            mesh_groups, dim0_group, offset, box_spec = opt._shard_info(param)
+            salt_t = self._salts.get(salt_val)
+            if salt_t is None or salt_t.device != param.device:
+                salt_t = self._salts[salt_val] = torch.tensor(salt_val, dtype=torch.int64, device=param.device)
+            lp, lg = local(param), local(grad)
+            args: list[Any] = list(cell_map.values())
+            args.append(lp)
+            if has_ecc:
+                args.append(local(st_p["param.ecc"]))
+            args.extend((lg, st_p["step"], salt_t))
+            state_layout: list[tuple[tuple[str, bool], ...]] = []
+            for key_map in chain_storage_keys(chain, group, param):
+                t_layout: list[tuple[str, bool]] = []
+                for logical_key, storage_key in key_map:
+                    if storage_key not in st_p:
+                        continue
+                    ecc_key = storage_key + ".ecc"
+                    if ecc_key in st_p:
+                        t_layout.append((logical_key, True))
+                        args.append(local(st_p[storage_key]))
+                        args.append(local(st_p[ecc_key]))
+                    else:
+                        t_layout.append((logical_key, False))
+                        args.append(local(st_p[storage_key]))
+                state_layout.append(tuple(t_layout))
+            sl_t = tuple(state_layout)
+            key = (
+                name,
+                tuple(param.shape),
+                tuple(lp.shape),
+                lp.dtype,
+                st_p["param.ecc"].dtype if has_ecc else None,
+                lg.dtype,
+                mesh_groups,
+                dim0_group,
+                offset,
+                box_spec,
+                cell_names,
+                tuple(sorted(consts.items())),
+                sl_t,
+            )
+            fn = self._compile_leaf(
+                key,
+                chain,
+                cell_names,
+                sl_t,
+                has_ecc,
+                mesh_groups,
+                dim0_group,
+                tuple(param.shape),
+                param.numel(),
+                offset,
+                box_spec,
+            )
+            fn(*args)
+            param.grad = None
+
+        return hook
+
+    def remove(self) -> None:
+        for handle in self.handles:
+            handle.remove()
+        self.handles = []
+
+    def __enter__(self) -> "BackwardStepHandle":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.remove()
+
+
+def step_in_backward(optimizer: Optimizer) -> BackwardStepHandle:
+    """Attach compiled post-accumulate-grad hooks to an elementwise `Optimizer` so each parameter
+    updates and frees its gradient immediately during backward. Do not combine with gradient
+    accumulation, `SAM`, backward-stat observers, `Modal` optimizers, or whole-leaf matrix optimizers."""
+    return BackwardStepHandle(optimizer)
