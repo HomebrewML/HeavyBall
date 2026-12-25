@@ -186,7 +186,10 @@ def test_init_state_all_storage_and_master_weights() -> None:
             mw_ok = True
             if mw is True:
                 mw_ok = all(
-                    "param.ecc" in opt.state[p] and opt.state[p]["param.ecc"].dtype is torch.int16 for p in params
+                    "param.ecc" in opt.state[p]
+                    and opt.state[p]["param.ecc"].dtype is torch.uint8
+                    and opt.state[p]["param.ecc"].shape == (*p.shape, 2)
+                    for p in params
                 )
             elif mw == "bfloat16+8":
                 mw_ok = all(
@@ -197,7 +200,7 @@ def test_init_state_all_storage_and_master_weights() -> None:
             ecc_dt_ok = True
             if storage == "bfloat16+16":
                 ecc_dt_ok = all(
-                    v.dtype is torch.int16
+                    v.dtype is torch.uint8 and v.shape[-1] == 2
                     for p in params
                     for k, v in opt.state[p].items()
                     if k.endswith(".ecc") and k != "param.ecc"

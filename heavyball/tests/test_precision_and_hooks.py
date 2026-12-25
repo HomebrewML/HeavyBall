@@ -148,7 +148,7 @@ def test_bfloat16_plus_16_lossless() -> None:
         device=DEVICE,
     )
     vals = torch.cat([rand_vals, special])
-    bf, ecc = _pack_bf16_ecc(vals, torch.int16)
+    bf, ecc = _pack_bf16_ecc(vals, torch.uint8)
     restored = promote(Stored(bf, ecc))
     finite_mask = torch.isfinite(vals)
     bits_exact = torch.equal(restored[finite_mask].view(torch.int32), vals[finite_mask].view(torch.int32))
@@ -190,8 +190,13 @@ def test_bfloat16_plus_16_lossless() -> None:
         breaks = len(counters["graph_break"])
         gap = max((pa - pb).abs().max().item() for pa, pb in zip(p_a, p_b))
         max_gap = max(max_gap, gap)
-        has_i16 = any(v.dtype is torch.int16 for p in p_a for k, v in opt_a.state[p].items() if k.endswith(".ecc"))
-        match_ok &= gap <= 1e-6 and breaks == 0 and has_i16
+        has_u8_16 = any(
+            v.dtype is torch.uint8 and v.shape == (*p.shape, 2)
+            for p in p_a
+            for k, v in opt_a.state[p].items()
+            if k.endswith(".ecc")
+        )
+        match_ok &= gap <= 1e-6 and breaks == 0 and has_u8_16
     check(
         "storage_dtype='bfloat16+16' matches 'float32' across AdamW/MuonAdamW/SOAP/PSGDKron",
         match_ok,
@@ -235,7 +240,11 @@ def test_master_weights() -> None:
     m8 = promote(Stored(p8.detach(), o8.state[p8]["param.ecc"]))
     err16 = (m16 - p_ref.detach()).abs().max().item()
     err8 = (m8 - p_ref.detach()).abs().mean().item()
-    dt_ok = o16.state[p16]["param.ecc"].dtype is torch.int16 and o8.state[p8]["param.ecc"].dtype is torch.int8
+    dt_ok = (
+        o16.state[p16]["param.ecc"].dtype is torch.uint8
+        and o16.state[p16]["param.ecc"].shape == (*p16.shape, 2)
+        and o8.state[p8]["param.ecc"].dtype is torch.int8
+    )
     bf_moved = p16.float().mean().item() > 1.005 and p8.float().mean().item() > 1.005
     check(
         "master_weights=True & 'bfloat16+8' accumulate 1000 x 1e-5 sub-ULP updates on bf16",

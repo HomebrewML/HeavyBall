@@ -10,9 +10,10 @@ every other chain runs on the leaf's local shard, with leaf-wide sums reduced ac
 import inspect
 import itertools
 import math
+import sys
 import weakref
 from collections import OrderedDict, namedtuple
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 from torch.distributed._functional_collectives import all_reduce
 from torch.distributed.tensor import DTensor
@@ -43,7 +45,8 @@ COMBO = {
     "combo_kernel_max_distance": -1,
 }
 # State storage by name: the parameter's own wide dtype, narrow fp16/bf16 with deterministic stochastic
-# rounding, or bf16 with 8 (int8, 15 fraction bits) or 16 (int16, lossless fp32) lower bits stored beside it.
+# rounding, or bf16 with 8 (int8, 15 fraction bits) or 16 (uint8 (*shape, 2), NCCL-safe lossless fp32)
+# lower bits stored beside it.
 STORAGE: dict[str, torch.dtype | None] = {
     "float32": None,
     "bfloat16": torch.bfloat16,
@@ -51,8 +54,8 @@ STORAGE: dict[str, torch.dtype | None] = {
     "bfloat16+16": torch.bfloat16,
     "float16": torch.float16,
 }
-CORRECTION: dict[str, torch.dtype] = {"bfloat16+8": torch.int8, "bfloat16+16": torch.int16}
-MASTER_WEIGHTS: dict[str, torch.dtype] = {"bfloat16+8": torch.int8, "bfloat16+16": torch.int16}
+CORRECTION: dict[str, torch.dtype] = {"bfloat16+8": torch.int8, "bfloat16+16": torch.uint8}
+MASTER_WEIGHTS: dict[str, torch.dtype] = {"bfloat16+8": torch.int8, "bfloat16+16": torch.uint8}
 MasterWeightsSpec = bool | Literal["none", "bfloat16+8", "bfloat16+16"] | None
 StorageDtype = Literal["float32", "bfloat16", "bfloat16+8", "bfloat16+16", "float16"]
 
@@ -99,15 +102,104 @@ class StatKey:
 
 
 def resolve_stat_key(spec: Any) -> StatKey | None:
-    """Normalize None, a StatKey, or an object carrying `.key: StatKey` into a StatKey."""
+    """Normalize None, a StatKey, a serialized `(name, sharded)` pair, or an object carrying
+    `.key: StatKey` into a `StatKey`."""
     if spec is None:
         return None
     if isinstance(spec, StatKey):
         return spec
+    if isinstance(spec, (tuple, list)) and len(spec) == 2 and isinstance(spec[0], str) and isinstance(spec[1], bool):
+        return StatKey(spec[0], sharded=spec[1])
     key = getattr(spec, "key", None)
     if isinstance(key, StatKey):
         return key
     raise ValueError(f"expected None, StatKey, or StatProducer with .key, got {spec!r}")
+
+
+def _serialize_stat_key(spec: Any) -> tuple[str, bool] | None:
+    """Encode a stat spec as a primitive `(name, sharded)` tuple so `param_groups` works with
+    `torch.load(weights_only=True)` and PyTorch DCP `StateDictOptions(cpu_offload=True, full_state_dict=True)`."""
+    key = resolve_stat_key(spec)
+    return None if key is None else (key.name, key.sharded)
+
+
+def _contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        strides[i] = strides[i + 1] * max(shape[i + 1], 1)
+    return tuple(strides)
+
+
+def _zeros_ecc(template: Tensor, corr_dtype: torch.dtype) -> Tensor:
+    """Allocate zero ECC storage matching `template`'s device, shape, and DTensor placements:
+    `int8` `(*shape)` for 8-bit ECC, or NCCL-safe `uint8` `(*shape, 2)` for 16-bit lossless ECC."""
+    if corr_dtype is torch.int8:
+        return torch.zeros_like(template, dtype=torch.int8)
+    g_shape = (*template.shape, 2)
+    if isinstance(template, DTensor):
+        lt = template.to_local()
+        loc = torch.zeros((*lt.shape, 2), dtype=torch.uint8, device=lt.device)
+        return DTensor.from_local(
+            loc,
+            template.device_mesh,
+            template.placements,
+            run_check=False,
+            shape=g_shape,
+            stride=_contiguous_stride(g_shape),
+        )
+    return torch.zeros(g_shape, dtype=torch.uint8, device=template.device)
+
+
+def _called_by_dcp_init_optim_state() -> bool:
+    """Detect PyTorch DCP's `_init_optim_state` probe (`grad=zeros, lr=0, opt.step(closure=None)`),
+    so HeavyBall initializes state via `init_state()` without compiling a dummy graph, mutating
+    retracted weights, or failing on closure or backward-stat optimizers."""
+    frame = sys._getframe(2)
+    for _ in range(4):
+        if frame is None:
+            return False
+        if (
+            frame.f_code.co_name == "_init_optim_state"
+            and frame.f_globals.get("__name__") == "torch.distributed.checkpoint.state_dict"
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _dcp_wants_full_state_dict() -> bool:
+    """True when `state_dict()` is invoked inside PyTorch DCP's `_get_optim_state_dict`
+    with `StateDictOptions(full_state_dict=True)`."""
+    frame = sys._getframe(2)
+    for _ in range(6):
+        if frame is None:
+            return False
+        if (
+            frame.f_code.co_name == "_get_optim_state_dict"
+            and frame.f_globals.get("__name__") == "torch.distributed.checkpoint.state_dict"
+        ):
+            info = frame.f_locals.get("info")
+            return bool(getattr(info, "full_state_dict", False))
+        frame = frame.f_back
+    return False
+
+
+def _check_not_fsdp1(param: Tensor) -> None:
+    """Fail loudly on legacy FSDP1 (`FullyShardedDataParallel` / Lightning `FSDPStrategy`), which flattens
+    2-D weights into 1-D non-DTensor slices and would silently downgrade matrix optimizers."""
+    if not isinstance(param, DTensor) and (
+        type(param).__name__ == "FlatParameter"
+        or getattr(param, "_fsdp_flattened", False)
+        or getattr(param, "_is_sharded", False)
+    ):
+        raise RuntimeError(
+            "HeavyBall does not support legacy FSDP1 (FullyShardedDataParallel / Lightning FSDPStrategy), "
+            "which flattens multi-dimensional parameters into 1-D slices without DTensor placements. "
+            "Use FSDP2 (torch.distributed.fsdp.fully_shard, or Lightning ModelParallelStrategy with "
+            "fully_shard in configure_model)."
+        )
 
 
 def set_param_stat(param: Tensor, key: StatKey, value: Tensor) -> None:
@@ -219,8 +311,8 @@ Leaf = namedtuple(
 
 
 class Stored(NamedTuple):
-    """Corrected narrow storage: a `bfloat16` primary tensor paired with `int8` (15-bit) or `int16`
-    (lossless 32-bit fp32) lower bits."""
+    """Corrected narrow storage: a `bfloat16` primary tensor paired with `int8` (15-bit) or
+    NCCL-safe `uint8` `(*shape, 2)` (lossless 32-bit fp32) lower bits."""
 
     value: Tensor
     correction: Tensor
@@ -332,8 +424,9 @@ def promote(x: Tensor | Stored | _BatchEntry) -> Tensor:
         # exponents and subnormals never lose bits to fast-math FTZ or overflow when exp == 255.
         word = x.value.view(torch.int16).to(torch.int32)
         exp = (word >> 7) & 0xFF
-        if x.correction.dtype is torch.int16:
-            lo = x.correction.to(torch.int32)
+        if x.correction.dtype is torch.uint8:
+            raw16 = x.correction[..., 0].to(torch.int32) | (x.correction[..., 1].to(torch.int32) << 8)
+            lo = raw16 - ((raw16 & 0x8000) << 1)
             # Round-to-nearest packing can step up into a power of two (mantissa == 0) with lo < 0;
             # below that boundary each fp32 ULP is half as wide (exp - 1).
             step_exp = torch.where(((word & 0x7F) == 0) & (lo < 0) & (exp > 1), exp - 1, exp)
@@ -385,8 +478,12 @@ def local(tensor: Tensor) -> Tensor:
 
 def arguments(scope: Mapping[str, Any], *consumed: str) -> dict[str, Any]:
     """A constructor's named arguments as its group defaults: `locals()` at its first line, without
-    `self`, `params`, `options` and the names the constructor itself consumes."""
-    return {name: value for name, value in scope.items() if name not in ("self", "params", "options", *consumed)}
+    `self`, `params`, `options`, Python's zero-arg `super()` `__class__` cell, and consumed names."""
+    return {
+        name: value
+        for name, value in scope.items()
+        if name not in ("self", "params", "options", "__class__", *consumed)
+    }
 
 
 def checked(
@@ -514,16 +611,18 @@ def _stochastic_round_fp16(x: Tensor) -> Tensor:
 
 
 def _pack_bf16_ecc(value: Tensor, corr_dtype: torch.dtype = torch.int8) -> tuple[Tensor, Tensor]:
-    """Pack fp32 into bf16 plus int8 (stochastically rounded 15-bit) or int16 (round-to-nearest bf16
-    + signed int16 bit residual, bijective lossless fp32 across all normals, subnormals, and ±0)."""
+    """Pack fp32 into bf16 plus int8 (stochastically rounded 15-bit) or uint8 (*shape, 2)
+    (round-to-nearest bf16 + little-endian signed 16-bit residual, bijective lossless fp32 across all
+    normals, subnormals, and ±0)."""
     bits = value.to(torch.float32).view(torch.int32)
-    if corr_dtype is torch.int16:
+    if corr_dtype is torch.uint8:
         finite = (bits & 0x7F800000) != 0x7F800000
         rounded = bits + 0x8000
         ovf = finite & ((rounded & 0x7F800000) == 0x7F800000)
         hi = torch.where(finite & ~ovf, rounded >> 16, bits >> 16).to(torch.int16)
-        lo = torch.where(finite, (bits - (hi.to(torch.int32) << 16)).clamp(-32768, 32767), 0).to(torch.int16)
-        return hi.view(torch.bfloat16), lo
+        lo = torch.where(finite, (bits - (hi.to(torch.int32) << 16)).clamp(-32768, 32767), 0) & 0xFFFF
+        corrs = torch.stack(((lo & 0xFF).to(torch.uint8), ((lo >> 8) & 0xFF).to(torch.uint8)), dim=-1)
+        return hi.view(torch.bfloat16), corrs
     rounded = (bits + _dither_bits(bits, 0xFF)) & -256
     rounded = torch.where((rounded & 0x7F800000) == 0x7F800000, bits & -256, rounded)
     return (rounded >> 16).to(torch.int16).view(torch.bfloat16), ((rounded >> 8) & 0xFF).to(torch.int8)
@@ -1108,12 +1207,10 @@ class Optimizer(torch.optim.Optimizer):
         self.combo_kernels = bool(combo_kernels)
         merged = dict(defaults or {})
         merged.update(extra_defaults)
-        merged["gradient"] = resolve_stat_key(gradient)
-        for opt_name in self.stat_options:
-            if opt_name in merged:
-                merged[opt_name] = resolve_stat_key(merged[opt_name])
+        merged["gradient"] = gradient
         merged["storage_dtype"] = storage_dtype
-        merged["master_weights"] = _normalize_master_weights(master_weights)
+        merged["master_weights"] = master_weights
+        self._normalize_group(merged)
         for name, chain in self.chains.items():
             if not chain:
                 raise ValueError(f"chain {name!r} is empty")
@@ -1135,10 +1232,9 @@ class Optimizer(torch.optim.Optimizer):
         super().__init__(params, merged)
         for group in self.param_groups:
             self._synced_groups[id(group)] = True
-            for opt_name in self.stat_options:
-                if opt_name in group:
-                    group[opt_name] = resolve_stat_key(group[opt_name])
-            group["master_weights"] = _normalize_master_weights(group.get("master_weights", False))
+            self._normalize_group(group)
+            for p in group["params"]:
+                _check_not_fsdp1(p)
             self.hyper(group)
             self._validate_group_stats(group)
         # Re-balance all initial whole leaves jointly across all initial groups (super().__init__ ran add_param_group per group).
@@ -1152,6 +1248,14 @@ class Optimizer(torch.optim.Optimizer):
         ]
         self._assign_whole_list(initial_whole)
 
+    def _normalize_group(self, group: dict[str, Any]) -> None:
+        for opt_name in self.stat_options:
+            if opt_name in group:
+                group[opt_name] = _serialize_stat_key(group[opt_name])
+        if "stats" in group and group["stats"] is not None:
+            group["stats"] = tuple(_serialize_stat_key(s) for s in group["stats"])
+        group["master_weights"] = _normalize_master_weights(group.get("master_weights", False))
+
     def _chain_reads(self, chain: Sequence[Callable[..., Any]], group: Mapping[str, Any] | None = None) -> set[StatKey]:
         return {key for fn in chain for key in reads_of(fn, group)}
 
@@ -1162,7 +1266,8 @@ class Optimizer(torch.optim.Optimizer):
             if sk is not None and opt_name != "gradient" and sk not in all_reads:
                 raise ValueError(f"{type(self).__name__} does not support {opt_name}={sk.name!r}")
         for stat in group.get("stats", ()):
-            if not isinstance(stat, StatKey) or stat not in all_reads:
+            sk = resolve_stat_key(stat)
+            if sk is None or sk not in all_reads:
                 raise ValueError(f"{type(self).__name__} does not consume stat {stat!r}")
 
     def route(self, param: Tensor, group: Mapping[str, Any]) -> str:
@@ -1261,19 +1366,15 @@ class Optimizer(torch.optim.Optimizer):
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         merged = {**self.defaults, **{key: value for key, value in param_group.items() if key != "params"}}
-        for opt_name in self.stat_options:
-            if opt_name in merged:
-                merged[opt_name] = resolve_stat_key(merged[opt_name])
-        merged["master_weights"] = _normalize_master_weights(merged.get("master_weights", False))
+        self._normalize_group(merged)
         self.hyper(merged)
         self._validate_group_stats(merged)
         super().add_param_group(param_group)
         added = self.param_groups[-1]
         self._synced_groups[id(added)] = True
-        for opt_name in self.stat_options:
-            if opt_name in merged:
-                added[opt_name] = merged[opt_name]
-        added["master_weights"] = merged["master_weights"]
+        self._normalize_group(added)
+        for p in added["params"]:
+            _check_not_fsdp1(p)
         whole_entries = [
             (p, added, self.chains[self.route(p, added)])
             for p in added["params"]
@@ -1282,28 +1383,103 @@ class Optimizer(torch.optim.Optimizer):
         self._assign_whole_list(whole_entries)
         self._clear_fast_grads()
 
+    def _gather_owner_state_to_rank0(self, sd: dict[str, Any]) -> None:
+        """Gather owner-only non-DTensor whole-leaf state tensors from ranks 1..world-1 onto rank 0
+        so PyTorch DCP `StateDictOptions(full_state_dict=True)` never drops non-rank-0 layers."""
+        w = world()
+        r = rank()
+        state_map = sd["state"]
+        local_meta: dict[Any, list[tuple[str, tuple[int, ...], torch.dtype]]] = {}
+        for pid, entry in state_map.items():
+            items = [
+                (k, tuple(v.shape), v.dtype)
+                for k, v in entry.items()
+                if isinstance(v, Tensor) and not isinstance(v, DTensor) and k != "step"
+            ]
+            if items:
+                local_meta[pid] = items
+        all_meta: list[dict[Any, list[tuple[str, tuple[int, ...], torch.dtype]]]] = [{} for _ in range(w)]
+        dist.all_gather_object(all_meta, local_meta)
+        seen: set[tuple[Any, str]] = {(pid, k) for pid, items in all_meta[0].items() for k, _, _ in items}
+        transfers: list[tuple[int, Any, str, tuple[int, ...], torch.dtype]] = []
+        for src in range(1, w):
+            for pid in sorted(all_meta[src], key=str):
+                for k, shape, dtype in all_meta[src][pid]:
+                    if (pid, k) not in seen:
+                        seen.add((pid, k))
+                        transfers.append((src, pid, k, shape, dtype))
+        if not transfers:
+            return
+        comm_dev = (
+            torch.device(f"cuda:{torch.cuda.current_device()}") if torch.cuda.is_available() else torch.device("cpu")
+        )
+        copied_pids: set[Any] = set()
+        for src, pid, k, shape, dtype in transfers:
+            if r == src:
+                send_t = state_map[pid][k].detach().contiguous().to(device=comm_dev)
+                if send_t.ndim == 0:
+                    send_t = send_t.reshape(1)
+                dist.send(send_t, dst=0)
+            elif r == 0:
+                buf = torch.empty(shape if shape else (1,), dtype=dtype, device=comm_dev)
+                dist.recv(buf, src=src)
+                if not shape:
+                    buf = buf.reshape(())
+                if pid not in copied_pids:
+                    state_map[pid] = dict(state_map.get(pid, {}))
+                    copied_pids.add(pid)
+                state_map[pid][k] = buf
+
+    def state_dict(self) -> dict[str, Any]:
+        sd = super().state_dict()
+        if (
+            self._sharding_mode != "replicated"
+            and dist.is_initialized()
+            and world() > 1
+            and _dcp_wants_full_state_dict()
+        ):
+            self._gather_owner_state_to_rank0(sd)
+        return sd
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         for group in state_dict["param_groups"]:
             merged = {**self.defaults, **{key: value for key, value in group.items() if key != "params"}}
-            for opt_name in self.stat_options:
-                if opt_name in merged:
-                    merged[opt_name] = resolve_stat_key(merged[opt_name])
-            merged["master_weights"] = _normalize_master_weights(merged.get("master_weights", False))
+            self._normalize_group(merged)
             self.hyper(merged)
             self._validate_group_stats(merged)
-        super().load_state_dict(state_dict)
-        # torch narrows floating state to the parameter dtype while loading; heavyball state keeps its own.
+        preserve = getattr(torch.optim, "preserve_state_dtype_on_load", None)
+        if preserve is not None:
+            with preserve():
+                super().load_state_dict(state_dict)
+        else:
+            super().load_state_dict(state_dict)
+        # Ensure loaded state tensors keep their exact saved dtype on the parameter's device,
+        # and drop whole-leaf state belonging to other ranks (e.g. from full_state_dict=True loads).
         params = {}
+        param_groups_by_id: dict[int, dict[str, Any]] = {}
         for saved, group in zip(state_dict["param_groups"], self.param_groups):
-            for opt_name in self.stat_options:
-                if opt_name in group:
-                    group[opt_name] = resolve_stat_key(group[opt_name])
-            group["master_weights"] = _normalize_master_weights(group.get("master_weights", False))
+            self._normalize_group(group)
             params.update(zip(saved["params"], group["params"]))
+            for p in group["params"]:
+                param_groups_by_id[id(p)] = group
+        local_rank = rank()
         for index, saved in state_dict["state"].items():
+            param = params[index]
+            drop_keys: set[str] = set()
+            if self._sharding_mode != "replicated":
+                group = param_groups_by_id[id(param)]
+                chain = self.chains[self.route(param, group)]
+                split = _whole_split(chain)
+                if split > 0 and self._owners.get(id(param), local_rank) != local_rank:
+                    key_maps = chain_storage_keys(chain, group, param)
+                    drop_keys = {sk for km in key_maps[:split] for _, sk in km}
+            st_p = self.state[param]
             for key, value in saved.items():
+                if key in drop_keys or key.removesuffix(".ecc") in drop_keys:
+                    st_p.pop(key, None)
+                    continue
                 if isinstance(value, Tensor):
-                    self.state[params[index]][key] = value.detach().to(device=params[index].device, copy=True)
+                    st_p[key] = value.detach().to(device=param.device, copy=True)
         self._cells.clear()
         self._shard_meta.clear()
         self._unseeded.clear()
@@ -1328,18 +1504,20 @@ class Optimizer(torch.optim.Optimizer):
         grad_key = resolve_stat_key(group.get("gradient"))
         return local(param.grad if grad_key is None else getattr(param, grad_key.name))
 
-    def _exchange_entry(self, group: Mapping[str, Any], matrix: Sequence[Tensor]) -> tuple[int, AnyExchange]:
-        key = (self._sharding_mode, *(id(p) for p in matrix))
+    def _exchange_entry_for(
+        self, group: Mapping[str, Any], owner_params: Sequence[Tensor], layout_tensors: Sequence[Tensor]
+    ) -> tuple[int, AnyExchange]:
+        key = (self._sharding_mode, *(id(p) for p in owner_params), *(tuple(t.shape) for t in layout_tensors))
         entry = self._exchanges.get(key)
         if entry is not None:
             self._exchanges.move_to_end(key)
             return entry
-        self._assign_whole_list([(p, group, self.chains[self.route(p, group)]) for p in matrix])
-        layouts = [layout(p) for p in matrix]
+        self._assign_whole_list([(p, group, self.chains[self.route(p, group)]) for p in owner_params])
+        layouts = [layout(t) for t in layout_tensors]
         if self._sharding_mode == "world":
-            exchange: AnyExchange = WorldExchange(layouts, [self._owners[id(p)] for p in matrix])
+            exchange: AnyExchange = WorldExchange(layouts, [self._owners[id(p)] for p in owner_params])
         elif self._sharding_mode == "shard":
-            exchange = ShardExchange(layouts, [self._owners[id(p)] for p in matrix])
+            exchange = ShardExchange(layouts, [self._owners[id(p)] for p in owner_params])
         else:
             exchange = AllGatherExchange(layouts)
         entry = (next(_EXCHANGE_SEQ), exchange)
@@ -1347,6 +1525,9 @@ class Optimizer(torch.optim.Optimizer):
         if len(self._exchanges) > _EXCHANGE_CACHE:
             self._exchanges.popitem(last=False)
         return entry
+
+    def _exchange_entry(self, group: Mapping[str, Any], matrix: Sequence[Tensor]) -> tuple[int, AnyExchange]:
+        return self._exchange_entry_for(group, matrix, matrix)
 
     def _exchange(self, group: Mapping[str, Any], matrix: Sequence[Tensor]) -> AnyExchange:
         return self._exchange_entry(group, matrix)[1]
@@ -1367,7 +1548,7 @@ class Optimizer(torch.optim.Optimizer):
             if param.dtype is torch.float16:
                 raise ValueError(f"master_weights={mw!r} is only supported for bfloat16 parameters (got torch.float16)")
             if param.dtype is torch.bfloat16:
-                state["param.ecc"] = torch.zeros_like(param, dtype=MASTER_WEIGHTS[mw])
+                state["param.ecc"] = _zeros_ecc(param, MASTER_WEIGHTS[mw])
         split = _whole_split(chain)
         if not owned and split == len(chain):
             return state
@@ -1399,7 +1580,7 @@ class Optimizer(torch.optim.Optimizer):
                 ):
                     value = torch.zeros_like(raw_val, dtype=narrow_dtype)
                     if correction is not None:
-                        ecc = torch.zeros_like(value, dtype=correction)
+                        ecc = _zeros_ecc(value, correction)
                         if raw_val.numel() and not raw_val.is_meta:
                             store(Stored(local(value), local(ecc)), local(raw_val))
                         state[storage_key] = value
@@ -1703,6 +1884,7 @@ class Optimizer(torch.optim.Optimizer):
         active = [param for param in group["params"] if param.grad is not None]
         grad_key = resolve_stat_key(group.get("gradient"))
         for param in active:
+            _check_not_fsdp1(param)
             grad = param.grad
             if grad.shape != param.shape or grad.device != param.device:
                 raise ValueError("gradient shape and device must match the parameter")
@@ -1805,10 +1987,9 @@ class Optimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def init_state(self) -> None:
         """Allocate optimizer state buffers without modifying parameters or compiling kernels.
-        Call before `torch.distributed.checkpoint.state_dict.get_optimizer_state_dict(model, opt)` on a
-        fresh optimizer so DCP does not invoke `_init_optim_state` -> `opt.step()` on live weights."""
+        Skips frozen (`requires_grad=False`) parameters so DCP checkpoints match training state."""
         for group in self.param_groups:
-            params = list(group["params"])
+            params = [param for param in group["params"] if param.requires_grad]
             if not params:
                 continue
             chains = [self.chains[self.route(param, group)] for param in params]
@@ -1841,6 +2022,9 @@ class Optimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+        if closure is None and not self.state and _called_by_dcp_init_optim_state():
+            self.init_state()
+            return None
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -1999,7 +2183,7 @@ class Optimizer(torch.optim.Optimizer):
                     if param.dtype is torch.bfloat16 and (
                         "param.ecc" not in st_p or st_p["param.ecc"].dtype is not MASTER_WEIGHTS[mw]
                     ):
-                        st_p["param.ecc"] = torch.zeros_like(param, dtype=MASTER_WEIGHTS[mw])
+                        st_p["param.ecc"] = _zeros_ecc(param, MASTER_WEIGHTS[mw])
                 has_param_ecc = mw is not None and "param.ecc" in st_p
                 step_t = st_p["step"]
                 lp = local(param)
@@ -2132,7 +2316,13 @@ class Optimizer(torch.optim.Optimizer):
             param_ex_id, parameters = self._exchange_entry(group, [active[i] for i in reads]) if reads else (0, None)
             reads_ecc = tuple(i for i in reads if leaf_meta[i].has_param_ecc)
             param_ecc_ex_id, param_ecc_ex = (
-                self._exchange_entry(group, [active[i] for i in reads_ecc]) if reads_ecc else (0, None)
+                self._exchange_entry_for(
+                    group,
+                    [active[i] for i in reads_ecc],
+                    [self.state[active[i]]["param.ecc"] for i in reads_ecc],
+                )
+                if reads_ecc
+                else (0, None)
             )
             param_ecc_dtypes = tuple(local(self.state[active[i]]["param.ecc"]).dtype for i in reads_ecc)
             whole_stat_keys = sorted(
@@ -2390,18 +2580,20 @@ class SAM(torch.optim.Optimizer):
         self.optimizer = optimizer
         self.normalizer = normalizer
         self.eps = float(eps)
-        super().__init__(
-            [{"params": group["params"]} for group in optimizer.param_groups],
-            dict(ball=float(ball), adaptive=bool(adaptive)),
-        )
+        super().__init__(optimizer.param_groups, dict(ball=float(ball), adaptive=bool(adaptive)))
+        self.state = optimizer.state
+        self.param_groups = optimizer.param_groups
+        self._sync_groups()
         self._cells: dict[int, list[Any]] = {}
         self._compiled: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
         self._shard_meta: dict[int, tuple[tuple[str, ...], int]] = {}
 
     def _sync_groups(self) -> None:
-        while len(self.param_groups) < len(self.optimizer.param_groups):
-            idx = len(self.param_groups)
-            self.add_param_group({"params": self.optimizer.param_groups[idx]["params"]})
+        self.state = self.optimizer.state
+        self.param_groups = self.optimizer.param_groups
+        for group in self.param_groups:
+            group.setdefault("ball", self.defaults["ball"])
+            group.setdefault("adaptive", self.defaults["adaptive"])
 
     def _leaf_shard(self, param: Tensor) -> tuple[tuple[str, ...], int]:
         info = self._shard_meta.get(id(param))
@@ -2486,7 +2678,12 @@ class SAM(torch.optim.Optimizer):
         return compiled(*flat_args)
 
     @torch.no_grad()
-    def step(self, closure: Callable[[], Tensor]) -> Tensor:
+    def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+        if closure is None:
+            if not self.state and _called_by_dcp_init_optim_state():
+                self.init_state()
+                return None
+            raise ValueError("SAM.step() requires a closure")
         with pause_observation(), torch.enable_grad():
             closure()
         plans = self._plan()
@@ -2522,10 +2719,12 @@ class SAM(torch.optim.Optimizer):
         self.optimizer.zero_grad(set_to_none)
 
     def state_dict(self) -> dict[str, Any]:
+        self._sync_groups()
         return self.optimizer.state_dict()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         self.optimizer.load_state_dict(state_dict)
+        self._sync_groups()
 
     def init_state(self) -> None:
         if hasattr(self.optimizer, "init_state"):
@@ -2538,6 +2737,58 @@ class SAM(torch.optim.Optimizer):
 
     def eval(self) -> "SAM":
         return self.train(False)
+
+
+class _SplitState(MutableMapping):
+    """Live `MutableMapping` view merging each child optimizer's `state` dict without sharing dict
+    identity across children, keeping each child's `state_dict()` isolated while PyTorch DCP and
+    Lightning observe live `SplitOpt.state`."""
+
+    def __init__(self, optimizers: Sequence[torch.optim.Optimizer]) -> None:
+        self._optimizers = optimizers
+        self._by_param: dict[int, torch.optim.Optimizer] = {}
+        self.refresh()
+
+    def refresh(self) -> None:
+        self._by_param = {id(p): opt for opt in self._optimizers for group in opt.param_groups for p in group["params"]}
+
+    def _owner(self, param: Any) -> torch.optim.Optimizer:
+        opt = self._by_param.get(id(param))
+        if opt is None:
+            self.refresh()
+            opt = self._by_param.get(id(param))
+        if opt is None:
+            raise KeyError(param)
+        return opt
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._owner(key).state[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._owner(key).state[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._owner(key).state[key]
+
+    def __contains__(self, key: object) -> bool:
+        opt = self._by_param.get(id(key))
+        if opt is not None:
+            return key in opt.state
+        return any(key in o.state for o in self._optimizers)
+
+    def __iter__(self) -> Iterator[Any]:
+        for opt in self._optimizers:
+            yield from opt.state
+
+    def __len__(self) -> int:
+        return sum(len(opt.state) for opt in self._optimizers)
+
+    def __bool__(self) -> bool:
+        return any(bool(opt.state) for opt in self._optimizers)
+
+    def clear(self) -> None:
+        for opt in self._optimizers:
+            opt.state.clear()
 
 
 class SplitOpt(torch.optim.Optimizer):
@@ -2553,9 +2804,21 @@ class SplitOpt(torch.optim.Optimizer):
         if not self.optimizers:
             raise ValueError("no optimizers created")
         super().__init__([group for optimizer in self.optimizers for group in optimizer.param_groups], {})
+        self.state = _SplitState(self.optimizers)
+        self._bind_children()
+
+    def _bind_children(self) -> None:
+        """Keep `self.param_groups` aliasing the live child group dicts and refresh the `_SplitState`
+        owner map so PyTorch LR schedulers, `torch.load(weights_only=True)`, and DCP work cleanly."""
+        self.param_groups[:] = [group for optimizer in self.optimizers for group in optimizer.param_groups]
+        if isinstance(self.state, _SplitState):
+            self.state.refresh()
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+        if closure is None and not self.state and _called_by_dcp_init_optim_state():
+            self.init_state()
+            return None
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -2569,16 +2832,72 @@ class SplitOpt(torch.optim.Optimizer):
             optimizer.zero_grad(set_to_none)
 
     def state_dict(self) -> dict[str, Any]:
-        return {"optimizers": [optimizer.state_dict() for optimizer in self.optimizers]}
+        merged_state: dict[int, dict[str, Any]] = {}
+        merged_groups: list[dict[str, Any]] = []
+        next_id = 0
+        for optimizer in self.optimizers:
+            sub_sd = optimizer.state_dict()
+            id_map: dict[int, int] = {}
+            for group in sub_sd["param_groups"]:
+                remapped = []
+                for old_id in group["params"]:
+                    if old_id not in id_map:
+                        id_map[old_id] = next_id
+                        next_id += 1
+                    remapped.append(id_map[old_id])
+                merged_groups.append({**group, "params": remapped})
+            for old_id, entry in sub_sd["state"].items():
+                if old_id in id_map:
+                    merged_state[id_map[old_id]] = entry
+        return {"state": merged_state, "param_groups": merged_groups}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        for optimizer, saved in zip(self.optimizers, state_dict["optimizers"], strict=True):
-            optimizer.load_state_dict(saved)
+        all_groups = state_dict["param_groups"]
+        all_state = state_dict["state"]
+        total_expected = sum(len(o.param_groups) for o in self.optimizers)
+        if len(all_groups) != total_expected:
+            raise ValueError(f"loaded state dict has {len(all_groups)} param groups, expected {total_expected}")
+        cursor = 0
+        for optimizer in self.optimizers:
+            n_groups = len(optimizer.param_groups)
+            slice_groups = all_groups[cursor : cursor + n_groups]
+            cursor += n_groups
+            id_map: dict[Any, int] = {}
+            sub_groups: list[dict[str, Any]] = []
+            for group in slice_groups:
+                remapped = []
+                for pid in group["params"]:
+                    if pid not in id_map:
+                        id_map[pid] = len(id_map)
+                    remapped.append(id_map[pid])
+                sub_groups.append({**group, "params": remapped})
+            sub_state = {id_map[pid]: all_state[pid] for pid in id_map if pid in all_state}
+            optimizer.load_state_dict({"state": sub_state, "param_groups": sub_groups})
+        self._bind_children()
 
     def init_state(self) -> None:
         for optimizer in self.optimizers:
             if hasattr(optimizer, "init_state"):
                 optimizer.init_state()
+            elif not optimizer.state:
+                saved_grads = []
+                saved_lrs = []
+                for g in optimizer.param_groups:
+                    if "lr" in g:
+                        saved_lrs.append((g, g["lr"]))
+                        g["lr"] = 0.0
+                    for p in g["params"]:
+                        if p.requires_grad and p.grad is None:
+                            saved_grads.append(p)
+                            p.grad = torch.zeros_like(p)
+                try:
+                    optimizer.step()
+                finally:
+                    for g, lr in saved_lrs:
+                        g["lr"] = lr
+                    for p in saved_grads:
+                        p.grad = None
+        self._bind_children()
 
     def train(self, mode: bool = True) -> "SplitOpt":
         for optimizer in self.optimizers:
@@ -2614,6 +2933,7 @@ class BackwardStepHandle:
                     f"step_in_backward does not support step-dependent group schedules on {type(optimizer).__name__}"
                 )
             for p_pos, param in enumerate(group["params"]):
+                _check_not_fsdp1(param)
                 name = optimizer.route(param, group)
                 chain = optimizer.chains[name]
                 if _whole_split(chain) > 0:
@@ -2708,7 +3028,7 @@ class BackwardStepHandle:
                 and param.dtype is torch.bfloat16
                 and ("param.ecc" not in st_p or st_p["param.ecc"].dtype is not MASTER_WEIGHTS[mw])
             ):
-                st_p["param.ecc"] = torch.zeros_like(param, dtype=MASTER_WEIGHTS[mw])
+                st_p["param.ecc"] = _zeros_ecc(param, MASTER_WEIGHTS[mw])
             has_ecc = mw is not None and "param.ecc" in st_p
             values = opt.hyper(group, wide(param.dtype))
             consts = opt.constants(group)

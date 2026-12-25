@@ -36,6 +36,7 @@ from .elementwise import (
 )
 from .optimizer import (
     _EMPTY_STATS,
+    _called_by_dcp_init_optim_state,
     arguments,
     batch_view,
     checked,
@@ -810,6 +811,9 @@ class Scion(Matrix):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+        if closure is None and not self.state and _called_by_dcp_init_optim_state():
+            self.init_state()
+            return None
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -832,13 +836,34 @@ class Scion(Matrix):
 _PSGD_GEOMETRIES = ("eq", "q0.5eq1.5", "qeq", "quad", "quad4p", "pro4p")
 _PSGD_DIRECT_P = frozenset(("quad4p", "pro4p"))
 _F32_EPS = torch.finfo(torch.float32).eps
+_PRECOND_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+}
+_PRECOND_DTYPE_NAMES: dict[torch.dtype, str] = {v: k for k, v in _PRECOND_DTYPES.items()}
+
+
+def _normalize_precond_dtype(value: torch.dtype | str | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value in _PRECOND_DTYPES:
+            return value
+        raise ValueError(f"invalid precond_dtype={value!r}; expected one of {tuple(_PRECOND_DTYPES)}")
+    if isinstance(value, torch.dtype):
+        if value in _PRECOND_DTYPE_NAMES:
+            return _PRECOND_DTYPE_NAMES[value]
+        raise ValueError(f"invalid precond_dtype={value!r}; expected one of {tuple(_PRECOND_DTYPE_NAMES)}")
+    raise ValueError(f"invalid precond_dtype={value!r}; expected None, torch.dtype, or dtype name")
 
 
 def _psgd_precond_dtype(group, fallback):
     if fallback is torch.float64:
         return torch.float64
-    chosen = group.get("precond_dtype")
-    return fallback if chosen is None else chosen
+    chosen = _normalize_precond_dtype(group.get("precond_dtype"))
+    return fallback if chosen is None else _PRECOND_DTYPES[chosen]
 
 
 def _psgd_rel_damping(p_dtype):
@@ -1033,6 +1058,8 @@ def h_kron(group, default_geometry="eq"):
         count("procrustes_steps", group["procrustes_steps"])
     if group.get("adjust_lr") not in (None, "muon"):
         raise ValueError(f"invalid adjust_lr={group['adjust_lr']!r}; expected None or 'muon'")
+    if "precond_dtype" in group:
+        _normalize_precond_dtype(group["precond_dtype"])
     if "relative_damping" not in group:
         rel = _F32_EPS
     elif group["relative_damping"] is None:
@@ -1205,11 +1232,8 @@ def kron_update(g, leaf, state, cells, ndim):
         a, b = h, v
         for i, q in enumerate(qs):
             if q.ndim == 1 + batch:
-                view_shape = ([q.shape[0]] if batch else []) + [1] * ndim
-                view_shape[i + batch] = -1
-                q_safe = torch.where(q.abs() >= min_normal, q, torch.where(q >= 0, min_normal, -min_normal))
-                a, b = a * q.view(view_shape), b / q_safe.view(view_shape)
-            elif ndim == 2 and i == 0:
+                continue
+            if ndim == 2 and i == 0:
                 a = along(a, i, q, batch=batch)
                 if p_dtype is torch.bfloat16:
                     b = torch.linalg.solve_triangular(q.mT.float(), b.float(), upper=False, left=True).to(p_dtype)
@@ -1224,6 +1248,12 @@ def kron_update(g, leaf, state, cells, ndim):
                 else:
                     solved = torch.linalg.solve_triangular(q, rhs, upper=True, left=False)
                 b = solved.view(moved.shape).movedim(-1, i + batch)
+        for i, q in enumerate(qs):
+            if q.ndim == 1 + batch:
+                view_shape = ([q.shape[0]] if batch else []) + [1] * ndim
+                view_shape[i + batch] = -1
+                q_safe = torch.where(q.abs() >= min_normal, q, torch.where(q >= 0, min_normal, -min_normal))
+                a, b = a * q.view(view_shape), b / q_safe.view(view_shape)
         for i, q in enumerate(qs):
             lb = state[f"lb{i}"]
             if q.ndim == 1 + batch:
@@ -1316,13 +1346,14 @@ def kron_update(g, leaf, state, cells, ndim):
 
 def _apply_kron_list(u, qs, ndim, batch, *, sqrt=False, use_cache=False):
     leaf_numel = u.numel() // u.shape[0] if batch else u.numel()
+    # Apply dense matrix factors before diagonal factors: factors on distinct axes commute, and
+    # trailing diagonal multiplies fuse into the matmul epilogue rather than a triton_mm prologue
+    # (avoiding repeated K-loop vector loads and PyTorch 2.16 triton_mm prologue alignment crashes
+    # when a diagonal axis length is not a multiple of 4).
     for i, q in enumerate(qs):
         if q.ndim == 1 + batch:
-            view_shape = ([q.shape[0]] if batch else []) + [1] * ndim
-            view_shape[i + batch] = -1
-            factor = q if (sqrt or use_cache) else q.square()
-            u = u * factor.view(view_shape)
-        elif sqrt:
+            continue
+        if sqrt:
             u = along(u, i, q, transpose=False, batch=batch)
         elif use_cache:
             u = along(u, i, q, transpose=True, batch=batch)
@@ -1333,6 +1364,12 @@ def _apply_kron_list(u, qs, ndim, batch, *, sqrt=False, use_cache=False):
                 u = along(along(u, i, q, transpose=False, batch=batch), i, q, transpose=True, batch=batch)
             else:
                 u = along(u, i, _gram_right(q), transpose=True, batch=batch)
+    for i, q in enumerate(qs):
+        if q.ndim == 1 + batch:
+            view_shape = ([q.shape[0]] if batch else []) + [1] * ndim
+            view_shape[i + batch] = -1
+            factor = q if (sqrt or use_cache) else q.square()
+            u = u * factor.view(view_shape)
     return u
 
 
@@ -1348,15 +1385,13 @@ def kron_keys(group, param=None):
 
 
 def _psgd_wide_keys(group, param=None):
-    if param is None or group.get("precond_dtype") is None:
+    if param is None:
         return ()
     ndim = max(param.ndim, 1)
     return tuple(f"q{i}" for i in range(ndim)) + (tuple(f"c{i}" for i in range(ndim)) if group.get("cached") else ())
 
 
 def _psgd_diag_wide_keys(group):
-    if group.get("precond_dtype") is None:
-        return ()
     return ("q0",) + (("c0",) if group.get("cached") else ())
 
 
@@ -1478,6 +1513,11 @@ class PSGDBase(Matrix):
     """The annealed preconditioner-update schedule of the PSGD family: the group ticks when the
     cumulative update probability crosses an integer, and reads its cache while the probability is low."""
 
+    def _normalize_group(self, group):
+        super()._normalize_group(group)
+        if "precond_dtype" in group:
+            group["precond_dtype"] = _normalize_precond_dtype(group["precond_dtype"])
+
     def prepare(self, group):
         super().prepare(group)
         group.setdefault("cumulative_prob", 0.0)
@@ -1584,7 +1624,7 @@ class PSGDNS4(PSGDBase):
         nesterov: bool = True,
         cached: bool = False,
         exp_avg_input: bool = True,
-        precond_dtype: torch.dtype | None = None,
+        precond_dtype: torch.dtype | str | None = None,
         lower_bound_beta: float = 0.9,
         dampening: float = 1e-9,
         relative_damping: float | None = None,
@@ -1610,6 +1650,7 @@ class PSGDNS4(PSGDBase):
             raise ValueError(f"invalid PSGD geometry={geometry!r}; expected one of {_PSGD_GEOMETRIES}")
         if geometry in _PSGD_DIRECT_P:
             cached = False
+        precond_dtype = _normalize_precond_dtype(precond_dtype)
         if update_clipping == "default":
             update_clipping = amp_clip(*grad_clip_max_amps) if grad_clip_max_amps is not None else None
         super().__init__(

@@ -314,12 +314,14 @@ def reshard(stage, path):
             device="cuda",
         )
         dist.all_reduce(has_ecc, op=dist.ReduceOp.MAX)
-        expected_mw_dt = torch.int16 if MASTER_WEIGHTS in (True, "bfloat16+16") else torch.int8
+        expected_mw_dt = torch.uint8 if MASTER_WEIGHTS in (True, "bfloat16+16") else torch.int8
         ecc_ok = True
         for g in opt.param_groups:
             for p in g["params"]:
                 if MASTER_WEIGHTS:
                     ecc_ok &= "param.ecc" in opt.state[p] and opt.state[p]["param.ecc"].dtype is expected_mw_dt
+                    if expected_mw_dt is torch.uint8:
+                        ecc_ok &= opt.state[p]["param.ecc"].shape == (*p.shape, 2)
                     ecc_ok &= isinstance(opt.state[p]["param.ecc"], DTensor) == isinstance(p, DTensor)
                 if STORAGE == "bfloat16+8":
                     for k, v in opt.state[p].items():

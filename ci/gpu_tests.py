@@ -1,17 +1,25 @@
 """Run the HeavyBall 4 cu135 GPU gate suite on ephemeral Vast.ai 4-GPU instance(s)."""
 
 import argparse
+import contextlib
 import json
 import os
 import signal
 import sys
 import time
+import uuid
 
 import requests
 
 API_BASE = "https://console.vast.ai/api/v0"
 API_KEY = os.environ.get("VASTAI_API_KEY") or os.environ.get("VAST_AI_API_KEY", "")
 IMAGE = os.environ.get("HB_CI_IMAGE", "pytorch/pytorch:2.16.0-cuda13.5-cudnn9-runtime")
+STATE_FILE = ".ci_vast_instances.json"
+RUN_LABEL = (
+    f"hb-ci-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+    if os.environ.get("GITHUB_RUN_ID")
+    else f"hb-ci-local-{uuid.uuid4().hex[:10]}"
+)
 
 
 def _detect_repo_and_branch():
@@ -60,8 +68,8 @@ GATES_ARTIFACT = "gates.log"
 GATES_ARTIFACT_BEGIN = "HEAVYBALL_GATES_BEGIN"
 GATES_ARTIFACT_END = "HEAVYBALL_GATES_END"
 POLL_INTERVAL = 5
-MAX_DPH = 1.70
-STUCK_TIMEOUT = 45
+MAX_DPH = float(os.environ.get("HB_CI_MAX_DPH", "3.00"))
+STUCK_TIMEOUT = 300
 MAX_RETRIES = 3
 
 
@@ -143,11 +151,29 @@ curl -s -X DELETE "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/" \
 """
 
 
+def _load_tracked_ids():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return set(data.get("instance_ids", ())), data.get("label")
+    except (OSError, json.JSONDecodeError):
+        return set(), None
+
+
+def _save_tracked_ids(instance_ids, label=RUN_LABEL):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as handle:
+            json.dump({"label": label, "instance_ids": sorted(instance_ids)}, handle)
+    except OSError:
+        pass
+
+
 def create_instance(offer_id, tier, shard):
     payload = {
         "client_id": "me",
         "image": IMAGE,
         "disk": GATES_DISK,
+        "label": RUN_LABEL,
         "onstart": ONSTART_SCRIPT.format(
             timeout=GATES_TIMEOUT,
             gates_command=_gates_command(tier, shard),
@@ -165,7 +191,12 @@ def create_instance(offer_id, tier, shard):
     if not body.get("success"):
         return None
     instance_id = body["new_contract"]
-    print(f"  Created instance {instance_id} for {GATES} --tier {tier} --shard {shard} on offer {offer_id}")
+    tracked, label = _load_tracked_ids()
+    tracked.add(instance_id)
+    _save_tracked_ids(tracked, label or RUN_LABEL)
+    print(
+        f"  Created instance {instance_id} ({RUN_LABEL}) for {GATES} --tier {tier} --shard {shard} on offer {offer_id}"
+    )
     return instance_id
 
 
@@ -211,9 +242,22 @@ def destroy_all(extra_ids=()):
 
 
 def teardown():
+    """Destroy only Vast.ai instances created by this CI run (by tracked ID or exact run label)."""
     if not API_KEY:
         return
-    destroy_all(get_instances())
+    tracked_ids, tracked_label = _load_tracked_ids()
+    target_label = tracked_label or (RUN_LABEL if os.environ.get("GITHUB_RUN_ID") else None)
+    live = get_instances()
+    owned = set(tracked_ids) & live.keys()
+    if target_label:
+        owned |= {iid for iid, info in live.items() if info.get("label") == target_label}
+    if not owned:
+        print("Teardown: no CI-owned Vast instances found.")
+        return
+    print(f"Teardown: destroying CI-owned Vast instances {sorted(owned)} (label={target_label})")
+    destroy_all(owned)
+    with contextlib.suppress(OSError):
+        os.remove(STATE_FILE)
 
 
 def _instance_elapsed(instance):

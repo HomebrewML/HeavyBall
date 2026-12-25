@@ -50,6 +50,7 @@ run_world4_token() {
     observe_lifecycle_hsdp) gate observe_lifecycle_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe_lifecycle_dist 2x2;;
     sam_fsdp) gate sam_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_sam --mesh 4;;
     sam_hsdp) gate sam_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_sam --mesh 2x2;;
+    realworld_dist) gate realworld_dist torchrun --nproc_per_node=4 -m heavyball.tests.test_realworld --mode dist;;
     *) echo "unknown world4 token: $tok" >&2; failed=$((failed + 1));;
   esac
 }
@@ -72,7 +73,7 @@ contracts_fast)
   done;;
 single)
   names=("${@:2}")
-  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam upstream training_tiny training_transformer_a training_transformer_b)
+  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam realworld upstream training_tiny training_transformer_a training_transformer_b)
   for name in "${names[@]}"; do
     case "$name" in
       full_step) gate full_step python3 -m heavyball.tests.test_full_step;;
@@ -92,6 +93,7 @@ single)
       modern_sota) gate modern_sota python3 -m heavyball.tests.test_modern_sota;;
       constraints) gate constraints python3 -m heavyball.tests.test_constraints;;
       sam) gate sam python3 -m heavyball.tests.test_sam;;
+      realworld) gate realworld python3 -m heavyball.tests.test_realworld --mode single;;
       upstream) gate upstream python3 -m heavyball.tests.test_upstream;;
       training) gate training python3 -m heavyball.tests.test_training;;
       training_tiny) gate training_tiny python3 -m heavyball.tests.test_training --suite tiny;;
@@ -121,7 +123,7 @@ world4)
     run_world4_token "reshard_ecc:$name"
     run_world4_token "reshard_mw:$name"
   done
-  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp; do
+  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp realworld_dist; do
     run_world4_token "$tok"
   done;;
 world4_part)

@@ -13,6 +13,8 @@ from torch import Tensor
 from .optimizer import (
     Optimizer,
     StatKey,
+    _called_by_dcp_init_optim_state,
+    _serialize_stat_key,
     _whole_split,
     arguments,
     batch_view,
@@ -739,6 +741,10 @@ def _split_stages(fns, *, label):
     return tuple(dirs), commit, tuple(retracts)
 
 
+def _as_tuple(items):
+    return (items,) if callable(items) else tuple(items)
+
+
 def _chain(
     body,
     *,
@@ -750,11 +756,11 @@ def _chain(
     pre=(),
     post=(),
 ):
-    head = tuple(pre) + ((clip(gradient_clipping),) if gradient_clipping else ())
+    head = _as_tuple(pre) + ((clip(gradient_clipping),) if gradient_clipping else ())
     if mars_on:
         head = head + (mars,)
     body_dirs, body_commit, body_retracts = _split_stages(tuple(body), label="body")
-    post_dirs, post_commit, post_retracts = _split_stages(tuple(post), label="post")
+    post_dirs, post_commit, post_retracts = _split_stages(_as_tuple(post), label="post")
     mid_tail = ((caution,) if caution_on else ()) + ((clip(update_clipping),) if update_clipping else ()) + post_dirs
     if body_commit is not None and post_commit is not None:
         if not getattr(body_commit, "_wd_commit", False):
@@ -802,7 +808,7 @@ class Elementwise(Optimizer):
             defaults,
             mars_gamma=mars_gamma,
             cautious_weight_decay=bool(cautious_weight_decay),
-            second_moment=resolve_stat_key(second_moment),
+            second_moment=_serialize_stat_key(second_moment),
             graft=bool(graft),
             palm=bool(palm),
             beta2_scale=float(beta2_scale),
@@ -1076,6 +1082,9 @@ class Modal(Elementwise):
         return cells["count"]
 
     def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+        if closure is None and not self.state and _called_by_dcp_init_optim_state():
+            self.init_state()
+            return None
         if any(group.get("train_mode", True) is False for group in self.param_groups):
             raise RuntimeError("optimizer is in eval mode; call train() before step()")
         return super().step(closure)
@@ -1109,7 +1118,11 @@ class Modal(Elementwise):
         ecc_idxs = [i for i, p in enumerate(owner_params) if "param.ecc" in self.state[p]]
         full_eccs: dict[int, torch.Tensor] = {}
         if ecc_idxs:
-            ecc_ex = self._exchange(group, [owner_params[i] for i in ecc_idxs])
+            _, ecc_ex = self._exchange_entry_for(
+                group,
+                [owner_params[i] for i in ecc_idxs],
+                [self.state[owner_params[i]]["param.ecc"] for i in ecc_idxs],
+            )
             ecc_locals = [local(self.state[owner_params[i]]["param.ecc"]) for i in ecc_idxs]
             ecc_dtypes = [f.dtype for f in ecc_locals]
             for i, fe in zip(ecc_idxs, ecc_ex.gather(ecc_locals, ecc_dtypes)):
@@ -1299,7 +1312,7 @@ def _sophia_consts(group):
         hess_tick = False
     else:
         k = count("hessian_update_every", every)
-        hess_tick = group["step"] % k == 1 % k
+        hess_tick = group.get("step", 0) % k == 1 % k
     return {"_hk": _sophia_key(group), "_hess_tick": hess_tick}
 
 
@@ -1351,7 +1364,7 @@ class SophiaG(Elementwise):
         **options: Any,
     ) -> None:
         defaults = arguments(locals())
-        defaults["hessian"] = resolve_stat_key(hessian)
+        defaults["hessian"] = _serialize_stat_key(hessian)
         super().__init__(params, defaults, **options)
 
     @torch.no_grad()
