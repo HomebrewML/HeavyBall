@@ -60,10 +60,10 @@ lane_multi() {
 
 FULL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT HyperBallAdamW Lion SignSGD SFAdamW MSAM MSAMLaProp MuonAdamW Scion SOAP Shampoo PSGDKron PSGDLRA LATHER SUDSAdamW Aurora Oblique SpEL SophiaG PSGDNS4 OnlineKLShampoo SPlus Dion Dion2 ADana Adan SinkGD APOLLO Mano)
 FAST_CONTRACTS=(AdamC UnscaledAdamW SignLaProp OrthoLaProp LaPropOrtho Muon MuonH MuonLaProp KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDPRO QSGD PSGDQuad AdaMuon NorMuon PolarGrad Dion3 DanaStarMK4)
-ALL_SINGLE=(training_tiny training_transformer_a training_transformer_b batching_clocks batching_bf16 rotation closure amp observe_lifecycle reference upstream observe stats_and_summary precision_and_hooks sam realworld full_step basis psgd modern_sota constraints)
+ALL_SINGLE=(training_tiny training_transformer_a training_transformer_b batching_clocks batching_bf16 rotation closure amp observe_lifecycle reference upstream observe stats_and_summary precision_and_hooks sam realworld production_seams full_step basis psgd modern_sota constraints)
 WORLD4_ALL=(
   dist:PSGDLRA dist:SOAP dist:PSGDKron dist:LATHER dist:SpEL dist:PSGDNS4 dist:OnlineKLShampoo
-  dist_smoke:PSGDQuad sharding stats_fsdp stats_hsdp realworld_dist
+  dist_smoke:PSGDQuad sharding stats_fsdp stats_hsdp realworld_dist production_seams_dist
   dist:Muon dist:MuonAdamW dist:Scion dist:KLSOAP dist:KLShampoo dist:Dion dist:Dion2
   dist_smoke:MuonLaProp dist_smoke:HeavySOAP dist_smoke:HeavyKLSOAP dist_smoke:SOLP dist_smoke:Dion3
   reshard:MuonAdamW reshard:SOAP reshard:PSGDKron
@@ -78,7 +78,7 @@ WORLD4_ALL=(
 
 if [ "$tier" = "pr" ]; then
   if [ "$n" -ge 4 ]; then
-    lane p1_fast "${gpus[0]}" single full_step basis psgd sam realworld stats_and_summary precision_and_hooks constraints
+    lane p1_fast "${gpus[0]}" single full_step basis psgd sam realworld production_seams stats_and_summary precision_and_hooks constraints
     lane p1_obs "${gpus[1]}" single reference upstream observe modern_sota
     lane p1_heavy "${gpus[2]}" single amp closure observe_lifecycle
     lane_multi p1_tf_contracts "${gpus[3]}" single training_transformer_a -- contracts_fast AdamW MuonAdamW SOAP PSGDKron PSGDNS4 LATHER SFAdamW SPlus Dion2 ADana MuonH
@@ -87,7 +87,7 @@ if [ "$tier" = "pr" ]; then
       sharding stats_fsdp stats_hsdp realworld_dist dist_smoke:MuonAdamW dist_smoke:SOAP dist_smoke:PSGDKron dist_smoke:PSGDNS4 dist_smoke:LATHER dist_smoke:SPlus dist_smoke:Dion2 reshard_ecc:SOAP reshard_mw:SOAP observe_fsdp sam_fsdp
     wait
   else
-    lane single "${gpus[0]}" single full_step basis psgd sam realworld stats_and_summary precision_and_hooks constraints reference upstream observe modern_sota amp closure observe_lifecycle training_transformer_a
+    lane single "${gpus[0]}" single full_step basis psgd sam realworld production_seams stats_and_summary precision_and_hooks constraints reference upstream observe modern_sota amp closure observe_lifecycle training_transformer_a
     lane contracts_fast "${gpus[$((n > 1 ? 1 : 0))]}" contracts_fast AdamW MuonAdamW SOAP PSGDKron PSGDNS4 LATHER SFAdamW SPlus Dion2 ADana MuonH
     wait
     echo "world4: needs four GPUs, this machine has $n"
@@ -127,11 +127,11 @@ elif [ "$shard_total" -eq 4 ] && [ "$n" -ge 4 ]; then
       lane world4 "${gpus[0]},${gpus[1]},${gpus[2]},${gpus[3]}" world4_part \
         dist:Shampoo dist:PSGDPRO dist:QSGD dist:SUDSAdamW dist:SFAdamW dist:SPlus dist:SinkGD \
         dist_smoke:HeavySOLP dist_smoke:SOAPNAdam dist_smoke:HeavySOAPNAdam dist_smoke:SOAPAdEMAMix dist_smoke:MuonH \
-        observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp
+        observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp production_seams_dist
       wait;;
     3)
       lane train_tf_a "${gpus[0]}" single training_transformer_a
-      lane quick_single "${gpus[1]}" single sam realworld full_step basis psgd precision_and_hooks
+      lane quick_single "${gpus[1]}" single sam realworld production_seams full_step basis psgd precision_and_hooks
       lane contracts_fast_2 "${gpus[2]}" contracts_fast "${FAST_CONTRACTS[@]:18:9}"
       lane train_tf_b "${gpus[3]}" single training_transformer_b
       wait

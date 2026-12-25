@@ -323,6 +323,142 @@ def test_single_odd_shapes_tied_lora_scaler_conv3d() -> None:
     check("Conv2d + Conv3d + odd 3D MoE tensor with PSGDNS4", bool(torch.isfinite(moe).all().item()))
 
 
+def test_single_wave2_regressions() -> None:
+    # 1. compile_step PyCodeObject cloning prevents shared accumulated_recompile_limit exhaustion.
+    with torch._dynamo.config.patch(accumulated_recompile_limit=4):
+        recomp_ok = True
+        for width in range(8, 28, 2):
+            p = nn.Parameter(torch.randn(width, 6, device=DEVICE))
+            opt = heavyball.AdamW([p], lr=1e-3)
+            p.grad = torch.randn_like(p)
+            opt.step()
+            recomp_ok &= bool(torch.isfinite(p).all().item())
+    check("compile_step isolates PyCodeObject across 10+ plans under accumulated_recompile_limit=4", recomp_ok)
+
+    # 2. truegrad_param_groups & snat_param_groups(truegrad=True) handle custom unsupported modules (e.g. HF Conv1D/RMSNorm).
+    class _CustomProj(nn.Module):
+        def __init__(self, d: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(d, d) * 0.05)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x @ self.weight
+
+    class _CustomModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(32, 16)
+            self.norm = nn.RMSNorm(16)
+            self.custom = _CustomProj(16)
+            self.lin = nn.Linear(16, 8)
+            self.scale = nn.Parameter(torch.ones(1))
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return self.lin(self.custom(self.norm(self.emb(idx)))) * self.scale
+
+    toks = torch.randint(0, 32, (4, 8), device=DEVICE)
+    for label, make_groups, obs_kw in (
+        ("truegrad_param_groups", lambda m: heavyball.truegrad_param_groups(m), {"truegrad": True, "snat": None}),
+        (
+            "snat_param_groups(truegrad=True)",
+            lambda m: heavyball.snat_param_groups(m, truegrad=True),
+            {"truegrad": True, "snat": 0.1},
+        ),
+    ):
+        cm = _CustomModel().to(DEVICE)
+        opt_c = heavyball.AdamW(make_groups(cm), lr=1e-3)
+        with heavyball.observe(cm, **obs_kw):
+            for _ in range(2):
+                opt_c.zero_grad(set_to_none=True)
+                cm(toks).square().mean().backward()
+                opt_c.step()
+        check(
+            f"{label} routes custom modules & standalone params cleanly",
+            all(torch.isfinite(p).all().item() for p in cm.parameters()),
+        )
+
+    # 3. model.zero_grad(True/False) and GradScaler forced-inf skips do not leave stale observe() stats.
+    mz = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 8)).to(DEVICE)
+    opt_z = heavyball.AdamW(heavyball.snat_param_groups(mz, truegrad=True), lr=1e-3)
+    scaler_z = torch.amp.GradScaler("cuda", init_scale=2.0**16)
+    xz = torch.randn(4, 16, device=DEVICE)
+    with heavyball.observe(mz, truegrad=True, snat=0.1, scaler=scaler_z):
+        mz(xz).square().mean().backward()
+        s0 = mz[0].weight.sum_grad_squared.clone()
+        opt_z.step()
+        mz.zero_grad(set_to_none=True)
+        mz(xz).square().mean().backward()
+        fresh_none = torch.allclose(mz[0].weight.sum_grad_squared, s0, rtol=5e-2, atol=1e-3)
+        opt_z.step()
+        mz.zero_grad(set_to_none=False)
+        mz(xz).square().mean().backward()
+        fresh_zero = torch.allclose(mz[0].weight.sum_grad_squared, s0, rtol=1e-1, atol=1e-3)
+        opt_z.step()
+        mz.zero_grad(set_to_none=True)
+        scaler_z.scale(mz(xz).square().mean()).backward()
+        mz[0].weight.grad.fill_(float("inf"))
+        scaler_z.step(opt_z)
+        scaler_z.update()
+        mz.zero_grad(set_to_none=True)
+        scaler_z.scale(mz(xz).square().mean()).backward()
+        scaler_z.step(opt_z)
+        scaler_z.update()
+    check(
+        "model.zero_grad(True/False) + GradScaler forced-inf skip clears stale observe() stats",
+        fresh_none and fresh_zero and all(torch.isfinite(p).all().item() for p in mz.parameters()),
+    )
+
+    # 4. Modal eval() checkpoint save/reload -> train() bit-exact continuation.
+    for cls_name, cls in (("SFAdamW", heavyball.SFAdamW), ("SPlus", heavyball.SPlus)):
+        torch.manual_seed(7)
+        m_ref = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+        o_ref = cls(m_ref.parameters(), lr=1e-3, storage_dtype="bfloat16+8", master_weights=True)
+        xs = [torch.randn(4, 16, device=DEVICE, dtype=torch.bfloat16) for _ in range(4)]
+        for i in range(2):
+            o_ref.zero_grad(set_to_none=True)
+            m_ref(xs[i]).float().square().mean().backward()
+            o_ref.step()
+        o_ref.eval()
+        buf = io.BytesIO()
+        torch.save({"m": m_ref.state_dict(), "o": o_ref.state_dict()}, buf)
+        o_ref.train()
+        for i in range(2, 4):
+            o_ref.zero_grad(set_to_none=True)
+            m_ref(xs[i]).float().square().mean().backward()
+            o_ref.step()
+        buf.seek(0)
+        ckpt = torch.load(buf, weights_only=True)
+        m_rel = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+        m_rel.load_state_dict(ckpt["m"])
+        o_rel = cls(m_rel.parameters(), lr=1e-3, storage_dtype="bfloat16+8", master_weights=True)
+        o_rel.load_state_dict(ckpt["o"])
+        o_rel.train()
+        for i in range(2, 4):
+            o_rel.zero_grad(set_to_none=True)
+            m_rel(xs[i]).float().square().mean().backward()
+            o_rel.step()
+        exact = all(torch.equal(a, b) for a, b in zip(m_ref.parameters(), m_rel.parameters()))
+        check(f"Modal eval() checkpoint reload -> train() bit-exact ({cls_name})", exact)
+
+    # 5. observe() on an already-compiled-and-run nn.Sequential invalidates stale hook-free Dynamo cache.
+    m_seq = nn.Sequential(nn.RMSNorm(16), nn.Linear(16, 32, bias=False), nn.GELU(), nn.Linear(32, 16, bias=False)).to(
+        DEVICE
+    )
+    c_seq = torch.compile(m_seq)
+    opt_seq = heavyball.AdamW(m_seq.parameters(), lr=1e-3)
+    x_seq = torch.randn(2, 4, 16, device=DEVICE)
+    c_seq(x_seq).sum().backward()
+    opt_seq.step()
+    opt_seq.zero_grad(set_to_none=True)
+    with heavyball.observe(m_seq, truegrad=True, snat=0.1):
+        c_seq(x_seq).sum().backward()
+        obs_ok = all(
+            getattr(p, "sum_grad_squared", None) is not None and getattr(p, "snat", None) is not None
+            for p in m_seq.parameters()
+        )
+    check("observe() fires hooks on already-compiled-and-run nn.Sequential", obs_ok)
+
+
 def test_dist_realworld() -> None:
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
@@ -556,6 +692,227 @@ def test_dist_realworld() -> None:
         check(f"DDP replica parity ({opt_name})", max_diff <= 1e-6, f"max_diff={max_diff:.2e}")
     dist.barrier()
 
+    # 6. HSDP 2x2 full_state_dict + broadcast_from_rank0 (non-rank0 empty dict) & cross-world 4->1 load without init_state().
+    from torch.distributed.checkpoint.state_dict import get_model_state_dict, set_model_state_dict
+
+    if world == 4:
+        hsdp_mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("replicate", "shard"))
+        for cfg_name, make_opt in (
+            (
+                "PSGDKron_mw",
+                lambda m: heavyball.PSGDKron(
+                    m.parameters(), lr=1e-3, max_size_triangular=64, storage_dtype="bfloat16+8", master_weights=True
+                ),
+            ),
+            (
+                "SOAP_mw",
+                lambda m: heavyball.SOAP(
+                    m.parameters(),
+                    lr=1e-3,
+                    max_precond_dim=64,
+                    precondition_frequency=2,
+                    storage_dtype="bfloat16+8",
+                    master_weights=True,
+                ),
+            ),
+            (
+                "SPlus_mw",
+                lambda m: heavyball.SPlus(m.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True),
+            ),
+        ):
+            torch.manual_seed(23)
+            m_h = _RealLM(layers=2, d=64, vocab=129).to(DEVICE, torch.bfloat16)
+            for blk in m_h.blocks:
+                fully_shard(blk, mesh=hsdp_mesh)
+            fully_shard(m_h, mesh=hsdp_mesh)
+            o_h = make_opt(m_h)
+            toks_h = [
+                torch.randint(0, 129, (2, 16), device=DEVICE, generator=torch.Generator(DEVICE).manual_seed(300 + s))
+                for s in range(4)
+            ]
+            for s in range(2):
+                o_h.zero_grad(set_to_none=True)
+                lg = m_h(toks_h[s][:, :-1]).float()
+                F.cross_entropy(lg.reshape(-1, lg.shape[-1]), toks_h[s][:, 1:].reshape(-1)).backward()
+                o_h.step()
+            save_o = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            m_sd = get_model_state_dict(m_h, options=save_o)
+            o_sd = get_optimizer_state_dict(m_h, o_h, options=save_o)
+            # PyTorch set_model_state_dict mutates its input dict in place (replacing CPU tensors with DTensors).
+            m_sd_plain = {k: v.clone() for k, v in m_sd.items()} if rank == 0 else {}
+            o_sd_plain = (
+                {
+                    "state": {
+                        k: {sk: (sv.clone() if isinstance(sv, torch.Tensor) else sv) for sk, sv in st.items()}
+                        for k, st in o_sd["state"].items()
+                    },
+                    "param_groups": [dict(g) for g in o_sd["param_groups"]],
+                }
+                if rank == 0
+                else {}
+            )
+
+            # Reload into fresh HSDP 2x2 with non-rank-0 empty dicts + broadcast_from_rank0=True
+            torch.manual_seed(99)
+            m_h2 = _RealLM(layers=2, d=64, vocab=129).to(DEVICE, torch.bfloat16)
+            for blk in m_h2.blocks:
+                fully_shard(blk, mesh=hsdp_mesh)
+            fully_shard(m_h2, mesh=hsdp_mesh)
+            o_h2 = make_opt(m_h2)
+            load_o = StateDictOptions(full_state_dict=True, broadcast_from_rank0=True)
+            set_model_state_dict(m_h2, m_sd if rank == 0 else {}, options=load_o)
+            set_optimizer_state_dict(m_h2, o_h2, optim_state_dict=o_sd if rank == 0 else {}, options=load_o)
+
+            for s in range(2, 4):
+                for mm, oo in ((m_h, o_h), (m_h2, o_h2)):
+                    oo.zero_grad(set_to_none=True)
+                    lg = mm(toks_h[s][:, :-1]).float()
+                    F.cross_entropy(lg.reshape(-1, lg.shape[-1]), toks_h[s][:, 1:].reshape(-1)).backward()
+                    oo.step()
+            gap_h = max(
+                (p1.full_tensor().float() - p2.full_tensor().float()).abs().max().item()
+                for p1, p2 in zip(m_h.parameters(), m_h2.parameters())
+            )
+            ok_h = torch.tensor([int(gap_h == 0.0)], device=DEVICE)
+            dist.all_reduce(ok_h, op=dist.ReduceOp.MIN)
+            check(
+                f"HSDP2x2 full_state_dict+broadcast_from_rank0 {cfg_name} bit-exact",
+                bool(ok_h.item()),
+                f"gap={gap_h:.2e}",
+            )
+
+            # Cross-world 4->1 (plain non-FSDP nn.Module): every rank enters DCP together with broadcast_from_rank0=True.
+            ref_final = get_model_state_dict(m_h, options=save_o)
+            m_1 = _RealLM(layers=2, d=64, vocab=129).to(DEVICE, torch.bfloat16)
+            o_1 = make_opt(m_1)
+            set_model_state_dict(m_1, m_sd_plain, options=load_o)
+            set_optimizer_state_dict(m_1, o_1, optim_state_dict=o_sd_plain, options=load_o)
+            for s in range(2, 4):
+                o_1.zero_grad(set_to_none=True)
+                lg = m_1(toks_h[s][:, :-1]).float()
+                F.cross_entropy(lg.reshape(-1, lg.shape[-1]), toks_h[s][:, 1:].reshape(-1)).backward()
+                o_1.step()
+            if rank == 0:
+                gap_1 = max(
+                    (m_1.state_dict()[k].detach().cpu().float() - ref_final[k].float()).abs().max().item()
+                    for k in ref_final
+                )
+                check(f"cross-world full_state_dict 4->plain {cfg_name}", gap_1 <= 1e-2, f"gap={gap_1:.3e}")
+            dist.barrier()
+
+    # 7. FSDP2 + compile(blocks) + act_ckpt + grad_accum(no_sync) + empty 1-D shard + observe(TG+SNAT) (after & before fully_shard).
+    from torch.utils.checkpoint import checkpoint
+
+    class _SeamLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(129, 64)
+            self.blocks = nn.ModuleList(
+                nn.Sequential(nn.RMSNorm(64), nn.Linear(64, 128, bias=False), nn.GELU(), nn.Linear(128, 64, bias=False))
+                for _ in range(2)
+            )
+            self.head = nn.Linear(64, 129, bias=False)
+            self.scale = nn.Parameter(torch.ones(1))
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            x = self.embed(idx)
+            for blk in self.blocks:
+                x = x + checkpoint(blk, x, use_reentrant=False)
+            return self.head(x) * self.scale
+
+    # First run a compiled non-observed model so stale hook-free Dynamo cache exists before observe() attaches.
+    m_warm = _SeamLM().to(DEVICE, torch.bfloat16)
+    for i in range(len(m_warm.blocks)):
+        m_warm.blocks[i] = torch.compile(m_warm.blocks[i])
+        fully_shard(m_warm.blocks[i], mesh=mesh)
+    fully_shard(m_warm, mesh=mesh)
+    toks_s = torch.randint(0, 129, (2, 16), device=DEVICE)
+    lg_w = m_warm(toks_s[:, :-1]).float()
+    F.cross_entropy(lg_w.reshape(-1, 129), toks_s[:, 1:].reshape(-1)).backward()
+    del m_warm
+
+    for obs_order in ("after_fsdp", "before_fsdp"):
+        torch.manual_seed(29)
+        m_s = _SeamLM().to(DEVICE, torch.bfloat16)
+        h_s = (
+            heavyball.observe(m_s, truegrad=True, snat=0.1, snat_abs_damping=1e-4)
+            if obs_order == "before_fsdp"
+            else None
+        )
+        for i in range(len(m_s.blocks)):
+            m_s.blocks[i] = torch.compile(m_s.blocks[i])
+            fully_shard(m_s.blocks[i], mesh=mesh)
+        fully_shard(m_s, mesh=mesh)
+        if obs_order == "after_fsdp":
+            h_s = heavyball.observe(m_s, truegrad=True, snat=0.1, snat_abs_damping=1e-4)
+        assert h_s is not None
+        with h_s:
+            opt_s = heavyball.AdamW(
+                heavyball.snat_param_groups(m_s, truegrad=True),
+                lr=1e-3,
+                storage_dtype="bfloat16+8",
+                master_weights=True,
+            )
+            for _ in range(2):
+                opt_s.zero_grad(set_to_none=True)
+                lg = m_s(toks_s[:, :-1]).float()
+                F.cross_entropy(lg.reshape(-1, 129), toks_s[:, 1:].reshape(-1)).backward()
+                opt_s.step()
+        fin_s = torch.tensor(
+            [int(all(torch.isfinite(p.to_local()).all().item() for p in m_s.parameters()))], device=DEVICE
+        )
+        dist.all_reduce(fin_s, op=dist.ReduceOp.MIN)
+        check(f"FSDP2+compile(blocks)+act_ckpt+empty_shard+observe(TG+SNAT) ({obs_order})", bool(fin_s.item()))
+    dist.barrier()
+
+    # 8. FSDP2 Modal eval() -> torch.no_grad() forward -> train() must reshard stale root/ZeRO-2 buffers!
+    for reshard_after in (True, False):
+        for cls_name, make_mod in (
+            (
+                "SFAdamW",
+                lambda m: heavyball.SFAdamW(m.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True),
+            ),
+            (
+                "SPlus",
+                lambda m: heavyball.SPlus(m.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True),
+            ),
+        ):
+            torch.manual_seed(31)
+            m_ev = _RealLM(layers=1, d=32, vocab=64, tied=True).to(DEVICE, torch.bfloat16)
+            for blk in m_ev.blocks:
+                fully_shard(blk, mesh=mesh, reshard_after_forward=reshard_after)
+            fully_shard(m_ev, mesh=mesh, reshard_after_forward=reshard_after)
+            o_ev = make_mod(m_ev)
+            toks_ev = torch.randint(0, 64, (2, 8), device=DEVICE)
+            for _ in range(3):
+                o_ev.zero_grad(set_to_none=True)
+                lg = m_ev(toks_ev[:, :-1]).float()
+                F.cross_entropy(lg.reshape(-1, 64), toks_ev[:, 1:].reshape(-1)).backward()
+                o_ev.step()
+            # Standard validation cycle: eval() -> no_grad() forward -> train() -> next training forward!
+            o_ev.eval()
+            m_ev.eval()
+            with torch.no_grad():
+                out_eval = m_ev(toks_ev[:, :-1]).float()
+            m_ev.train()
+            o_ev.train()
+            all_dtensor = all(hasattr(p, "to_local") for p in m_ev.parameters())
+            out_after_train = m_ev(toks_ev[:, :-1]).float()
+            m_ev.reshard()
+            for blk in m_ev.blocks:
+                blk.reshard()
+            out_fresh_train = m_ev(toks_ev[:, :-1]).float()
+            diff_fresh = (out_after_train - out_fresh_train).abs().max().item()
+            diff_eval = (out_after_train - out_eval).abs().max().item()
+            ok_ev = torch.tensor([int(all_dtensor and diff_fresh == 0.0 and diff_eval > 0.0)], device=DEVICE)
+            dist.all_reduce(ok_ev, op=dist.ReduceOp.MIN)
+            check(
+                f"FSDP2 Modal eval()->no_grad()->train() reshards stale buffers ({cls_name}, reshard={reshard_after})",
+                bool(ok_ev.item()),
+                f"dtensor={all_dtensor} diff_fresh={diff_fresh:.2e} diff_eval={diff_eval:.2e}",
+            )
+    dist.barrier()
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -564,7 +921,11 @@ def main() -> None:
     started = time.monotonic()
     assert torch.cuda.is_available(), "CUDA required"
     if args.mode == "single":
-        for fn in (test_single_serialization_and_ergonomics, test_single_odd_shapes_tied_lora_scaler_conv3d):
+        for fn in (
+            test_single_serialization_and_ergonomics,
+            test_single_odd_shapes_tied_lora_scaler_conv3d,
+            test_single_wave2_regressions,
+        ):
             try:
                 fn()
             except Exception as exc:

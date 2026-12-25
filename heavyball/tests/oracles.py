@@ -968,8 +968,10 @@ class HB3SOAPReference:
         quotient = (q * power).sum(0)
         noise = min(64 * q.shape[0] * torch.finfo(gg.dtype).eps, 0.125)
         magnitude = quotient.abs().amax().clamp_min(torch.finfo(gg.dtype).tiny)
-        work = power + max(floor, noise) * magnitude * q
-        order = torch.argsort(quotient, descending=True)
+        lift = max(floor, noise) * magnitude
+        work = power + lift * q
+        sort_key = torch.where(quotient.abs() > lift, quotient, torch.zeros_like(quotient))
+        order = torch.argsort(sort_key, descending=True, stable=True)
         basis_q, triangular = torch.linalg.qr(work[:, order])
         signs = triangular.diagonal().sign()
         return (basis_q * torch.where(signs != 0, signs, torch.ones_like(signs)))[:, torch.argsort(order)]

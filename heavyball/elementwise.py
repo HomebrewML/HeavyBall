@@ -3,12 +3,15 @@ compute dtype and writes it back through `store`. Diagonal second moments are st
 advanced with `torch.hypot` so extreme finite scales never overflow. Leaf-wide reductions go through
 `leaf_sum`, `leaf_max`, and `leaf_norm`, which reduce across the ranks holding a sharded leaf."""
 
+import gc
 import math
-from collections.abc import Callable, Mapping, Sequence
+import weakref
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import torch
 from torch import Tensor
+from torch.distributed.tensor import DTensor
 
 from .optimizer import (
     Optimizer,
@@ -1070,6 +1073,39 @@ class HyperBallAdamW(Elementwise):
         return "ball" if param.ndim >= 2 else "vector"
 
 
+def _discover_fsdp2_groups(params: Iterable[Tensor]) -> list[weakref.ref[Any]]:
+    """Find the `FSDPParamGroup`s owning FSDP2 `DTensor` parameters so mode swaps can reshard stale
+    unsharded buffers left behind by `torch.no_grad()` forwards (root module or `reshard_after_forward=False`)."""
+    dtensors = [p for p in params if isinstance(p, DTensor)]
+    if not dtensors:
+        return []
+    try:
+        from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
+        from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+    except ImportError:
+        return []
+    found: list[weakref.ref[Any]] = []
+    seen: set[int] = set()
+    for p in dtensors:
+        for ref in gc.get_referrers(p):
+            if not (isinstance(ref, dict) and ref.get("sharded_param") is p):
+                continue
+            for owner in gc.get_referrers(ref):
+                if not isinstance(owner, FSDPParam):
+                    continue
+                for lst in gc.get_referrers(owner):
+                    if not isinstance(lst, list):
+                        continue
+                    for d in gc.get_referrers(lst):
+                        if not (isinstance(d, dict) and d.get("fsdp_params") is lst):
+                            continue
+                        for pg in gc.get_referrers(d):
+                            if isinstance(pg, FSDPParamGroup) and id(pg) not in seen:
+                                seen.add(id(pg))
+                                found.append(weakref.ref(pg))
+    return found
+
+
 class Modal(Elementwise):
     """An optimizer whose parameters sit somewhere other than its iterate `z` while training; `eval()`
     moves them onto the iterate and `train()` back. The mode is checkpointed with the group. Its
@@ -1148,12 +1184,25 @@ class Modal(Elementwise):
             write_modal(param_target(p, saved), shard)
 
     @torch.no_grad()
+    def _reshard_fsdp2_group(self, group: Mapping[str, Any]) -> None:
+        cache: dict[tuple[int, tuple[int, ...]], list[weakref.ref[Any]]] = self.__dict__.setdefault("_fsdp2_groups", {})
+        gkey = (id(group), tuple(id(p) for p in group["params"]))
+        refs = cache.get(gkey)
+        if refs is None:
+            refs = cache[gkey] = _discover_fsdp2_groups(group["params"])
+        for ref in refs:
+            pg = ref()
+            if pg is not None and pg.is_unsharded:
+                pg.reshard()
+
+    @torch.no_grad()
     def train(self, mode: bool = True) -> "Modal":
         for group in self.param_groups:
             if group.get("train_mode", True) == mode:
                 continue
             group["train_mode"] = mode
             self._swap_group(group, mode)
+            self._reshard_fsdp2_group(group)
         return self
 
 

@@ -175,9 +175,9 @@ def refine(gg, q, floor):
     noise = min(64 * q.shape[-1] * torch.finfo(gg.dtype).eps, 0.125)
     lift = floor.clamp(min=noise) * quotient.abs().amax(dim=-1, keepdim=True).clamp_min(torch.finfo(gg.dtype).tiny)
     work = power + lift.unsqueeze(-2) * q
-    # Zero out sub-noise null-space quotients so 1-ULP GEMM fusion differences cannot permute degenerate columns.
+    # Zero out sub-noise null-space quotients and sort stably so degenerate columns never permute across GPUs.
     sort_key = torch.where(quotient.abs() > lift, quotient, torch.zeros_like(quotient))
-    order = torch.argsort(sort_key, dim=-1, descending=True)
+    order = torch.argsort(sort_key, dim=-1, descending=True, stable=True)
     index = order.unsqueeze(-2).expand_as(work)
     basis_q, triangular = torch.linalg.qr(work.gather(-1, index))
     signs = triangular.diagonal(dim1=-2, dim2=-1).sign()

@@ -20,7 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, ref as _weakref
 
 import torch
 import torch.distributed as dist
@@ -1296,12 +1296,44 @@ class SNAT:
         }
 
 
+def _invalidate_observed_code(model: nn.Module) -> None:
+    """Clear stale hook-free Dynamo code caches on `model` (PyTorch skips empty-hook guards by default)."""
+    reset_code = getattr(torch._dynamo, "reset_code", None)
+    if reset_code is None:
+        return
+    seen: set[Any] = set()
+
+    def _reset(obj: Any) -> None:
+        while obj is not None:
+            code = getattr(obj, "__code__", None)
+            if code is not None and code not in seen:
+                seen.add(code)
+                reset_code(code)
+            obj = getattr(obj, "__wrapped__", None)
+
+    try:
+        from torch._dynamo import external_utils
+
+        _reset(external_utils.wrap_inline(lambda: None))
+    except Exception:
+        pass
+    for mod in model.modules():
+        _reset(getattr(mod, "forward", None))
+        _reset(getattr(type(mod), "forward", None))
+        orig = getattr(mod, "_orig_mod", None)
+        if orig is not None:
+            _reset(getattr(orig, "forward", None))
+            _reset(getattr(type(orig), "forward", None))
+
+
 class _Backward:
     """One backward pass's observations across every autograd task running it."""
 
     def __init__(self) -> None:
         self.records: dict[int, dict[nn.Parameter, list[Any]]] = {}
         self.live: set[int] = set()
+        self.seen_leaves: set[int] = set()
+        self.fresh_leaves: set[int] = set()
 
 
 class StatsHandle:
@@ -1321,18 +1353,22 @@ class StatsHandle:
         if not producers:
             raise ValueError("attach requires at least one StatProducer")
         self.producers = tuple(producers)
+        self._model = _weakref(model)
         param_order = {p: i for i, (_, p) in enumerate(model.named_parameters())}
         self.ctx = CaptureContext(
             scaler=scaler, loss_reduction=loss_reduction, param_order=param_order, process_group=process_group
         )
         self.pending: WeakValueDictionary[int, _Backward] = WeakValueDictionary()
+        self._published: dict[int, tuple[int, int]] = {}
+        self._leaf_maps: list[tuple[nn.Module, dict[str, nn.Parameter]]] = []
         self.handles: list[Any] = []
         for module in model.modules():
             matched = [prod for prod in self.producers if isinstance(module, prod.module_types)]
             if matched:
-                self.handles.append(
-                    module.register_forward_hook(self._forward(matched, dict(module.named_parameters(recurse=False))))
-                )
+                leaves = dict(module.named_parameters(recurse=False))
+                self._leaf_maps.append((module, leaves))
+                self.handles.append(module.register_forward_hook(self._forward(matched, leaves)))
+        _invalidate_observed_code(model)
 
     @property
     def solve_counts(self) -> dict[nn.Parameter, int]:
@@ -1381,6 +1417,20 @@ class StatsHandle:
         if not self.handles or observation_paused():
             return
         capture = self._capture(torch._C._current_graph_task_id(), parent)
+        for leaf in leaves.values():
+            lid = id(leaf)
+            if lid in capture.seen_leaves:
+                continue
+            capture.seen_leaves.add(lid)
+            prev = self._published.get(lid)
+            if prev is not None:
+                g = leaf.grad
+                if g is None:
+                    capture.fresh_leaves.add(lid)
+                else:
+                    lg = local(g)
+                    if id(lg) != prev[0] or lg._version != prev[1]:
+                        capture.fresh_leaves.add(lid)
         with torch.no_grad():
             shared_factors: list[tuple[nn.Parameter, tuple[Any, ...]]] | None = None
             shared_ids: set[int] = set()
@@ -1411,17 +1461,49 @@ class StatsHandle:
             # FSDP may queue its finalizer from a later hook on this same output.
             torch.autograd.graph.queue_callback(lambda: self._finish(capture))
 
+    def _refresh_leaves(self, capture: _Backward) -> None:
+        """Remap leaf references if `fully_shard` replaced `nn.Parameter` objects after `observe()`."""
+        remap: dict[int, nn.Parameter] = {}
+        for module, leaves in self._leaf_maps:
+            for name, old_leaf in list(leaves.items()):
+                cur = module._parameters.get(name)
+                if isinstance(cur, nn.Parameter) and cur is not old_leaf:
+                    leaves[name] = cur
+                    remap[id(old_leaf)] = cur
+        if not remap:
+            return
+        model = self._model()
+        if model is not None:
+            self.ctx.param_order = {p: i for i, (_, p) in enumerate(model.named_parameters())}
+        else:
+            for old_leaf in list(self.ctx.param_order):
+                cur = remap.get(id(old_leaf))
+                if cur is not None:
+                    self.ctx.param_order[cur] = self.ctx.param_order.pop(old_leaf)
+        for old_id, cur in remap.items():
+            if old_id in capture.fresh_leaves:
+                capture.fresh_leaves.add(id(cur))
+        for pid, bucket in capture.records.items():
+            if any(id(leaf) in remap for leaf in bucket):
+                updated: dict[nn.Parameter, list[Any]] = {}
+                for leaf, recs in bucket.items():
+                    target = remap.get(id(leaf), leaf)
+                    if target.requires_grad:
+                        updated.setdefault(target, []).extend(recs)
+                capture.records[pid] = updated
+
     @torch.no_grad()
     def _finish(self, capture: _Backward) -> None:
         if not self.handles:
             return
+        self._refresh_leaves(capture)
         ready: list[tuple[nn.Parameter, StatKey, Tensor]] = []
         for prod in self.producers:
             records = capture.records.get(id(prod))
             if not records:
                 continue
             for leaf, value in prod.finalize(records, self.ctx).items():
-                have = getattr(leaf, prod.key.name, None)
+                have = None if id(leaf) in capture.fresh_leaves else getattr(leaf, prod.key.name, None)
                 if have is not None and not getattr(prod, "accumulates", True):
                     raise RuntimeError(
                         f"{type(prod).__name__} cannot accumulate across multiple backward passes without "
@@ -1432,11 +1514,20 @@ class StatsHandle:
         if self.handles:
             for leaf, key, value in ready:
                 set_param_stat(leaf, key, value)
+                lid = id(leaf)
+                g = leaf.grad
+                if g is not None:
+                    lg = local(g)
+                    self._published[lid] = (id(lg), lg._version)
+                else:
+                    self._published.pop(lid, None)
 
     def remove(self) -> None:
         for handle in self.handles:
             handle.remove()
         self.handles = []
+        self._leaf_maps.clear()
+        self._published.clear()
 
     def __enter__(self) -> "StatsHandle":
         return self
@@ -1445,25 +1536,26 @@ class StatsHandle:
         self.remove()
 
 
-def snat_param_groups(
+def truegrad_param_groups(
     model: nn.Module,
     *,
-    producer: SNAT | None = None,
-    snat_kwargs: Mapping[str, Any] | None = None,
+    producer: TrueGrad | None = None,
+    truegrad_kwargs: Mapping[str, Any] | None = None,
     other_kwargs: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Split `model`'s parameters into explicit optimizer param groups: one group with
-    `gradient=SNAT_KEY` for parameters belonging to SNAT-supported modules (e.g. `Linear`, `Conv`,
-    `Norm`), and a second ordinary-gradient group for excluded modules (such as `nn.Embedding`)."""
-    supported_types = producer.module_types if producer is not None else tuple(SNAT._DEFAULT_HANDLERS)
-    key = producer.key if producer is not None else SNAT_KEY
+    `second_moment=TRUEGRAD` for parameters belonging to TrueGrad-supported modules (`Linear`, `Conv`,
+    `Norm`, `Embedding`), and a second ordinary-second-moment group for custom/unsupported modules
+    (such as HuggingFace `Conv1D`, custom `*RMSNorm`, or standalone parameters)."""
+    supported_types = producer.module_types if producer is not None else tuple(TrueGrad._DEFAULT_HANDLERS)
+    key = producer.key if producer is not None else TRUEGRAD
     covered: set[int] = set()
     for module in model.modules():
         if isinstance(module, supported_types):
             for p in module.parameters(recurse=False):
                 if p.requires_grad:
                     covered.add(id(p))
-    snat_params: list[nn.Parameter] = []
+    tg_params: list[nn.Parameter] = []
     other_params: list[nn.Parameter] = []
     seen: set[int] = set()
     for p in model.parameters():
@@ -1471,14 +1563,89 @@ def snat_param_groups(
             continue
         seen.add(id(p))
         if id(p) in covered:
-            snat_params.append(p)
+            tg_params.append(p)
         else:
             other_params.append(p)
     groups: list[dict[str, Any]] = []
-    if snat_params:
-        groups.append({"params": snat_params, "gradient": key, **(dict(snat_kwargs) if snat_kwargs else {})})
+    if tg_params:
+        groups.append({"params": tg_params, "second_moment": key, **(dict(truegrad_kwargs) if truegrad_kwargs else {})})
     if other_params:
-        groups.append({"params": other_params, **(dict(other_kwargs) if other_kwargs else {})})
+        groups.append({"params": other_params, "second_moment": None, **(dict(other_kwargs) if other_kwargs else {})})
+    return groups
+
+
+def snat_param_groups(
+    model: nn.Module,
+    *,
+    producer: SNAT | None = None,
+    truegrad: bool | TrueGrad | None = None,
+    snat_kwargs: Mapping[str, Any] | None = None,
+    other_kwargs: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Split `model`'s parameters into explicit optimizer param groups: one group with
+    `gradient=SNAT_KEY` for parameters belonging to SNAT-supported modules (e.g. `Linear`, `Conv`,
+    `Norm`), and ordinary-gradient group(s) for excluded modules (such as `nn.Embedding`).
+    When `truegrad=True` (or a `TrueGrad` producer), also routes `second_moment=TRUEGRAD` only onto
+    TrueGrad-supported modules so custom modules (e.g. HF `*RMSNorm` / `Conv1D`) fall back cleanly."""
+    supported_types = producer.module_types if producer is not None else tuple(SNAT._DEFAULT_HANDLERS)
+    key = producer.key if producer is not None else SNAT_KEY
+    snat_covered: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, supported_types):
+            for p in module.parameters(recurse=False):
+                if p.requires_grad:
+                    snat_covered.add(id(p))
+    use_tg = bool(truegrad)
+    tg_types = truegrad.module_types if isinstance(truegrad, TrueGrad) else tuple(TrueGrad._DEFAULT_HANDLERS)
+    tg_key = truegrad.key if isinstance(truegrad, TrueGrad) else TRUEGRAD
+    tg_covered: set[int] = set()
+    if use_tg:
+        for module in model.modules():
+            if isinstance(module, tg_types):
+                for p in module.parameters(recurse=False):
+                    if p.requires_grad:
+                        tg_covered.add(id(p))
+    snat_tg_params: list[nn.Parameter] = []
+    snat_only_params: list[nn.Parameter] = []
+    tg_only_params: list[nn.Parameter] = []
+    other_params: list[nn.Parameter] = []
+    seen: set[int] = set()
+    for p in model.parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        in_snat = id(p) in snat_covered
+        in_tg = use_tg and id(p) in tg_covered
+        if in_snat and in_tg:
+            snat_tg_params.append(p)
+        elif in_snat:
+            snat_only_params.append(p)
+        elif in_tg:
+            tg_only_params.append(p)
+        else:
+            other_params.append(p)
+    groups: list[dict[str, Any]] = []
+    if snat_tg_params:
+        groups.append(
+            {
+                "params": snat_tg_params,
+                "gradient": key,
+                "second_moment": tg_key,
+                **(dict(snat_kwargs) if snat_kwargs else {}),
+            }
+        )
+    if snat_only_params:
+        extra = {"second_moment": None} if use_tg else {}
+        groups.append(
+            {"params": snat_only_params, "gradient": key, **extra, **(dict(snat_kwargs) if snat_kwargs else {})}
+        )
+    if tg_only_params:
+        groups.append(
+            {"params": tg_only_params, "second_moment": tg_key, **(dict(other_kwargs) if other_kwargs else {})}
+        )
+    if other_params:
+        extra = {"second_moment": None} if use_tg else {}
+        groups.append({"params": other_params, **extra, **(dict(other_kwargs) if other_kwargs else {})})
     return groups
 
 

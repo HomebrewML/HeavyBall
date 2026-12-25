@@ -13,7 +13,7 @@ trap 'rm -rf "$lane_cache"' EXIT
 gate() {
   local name=$1; shift
   echo "=== $name"
-  TORCHINDUCTOR_CACHE_DIR="$lane_cache" "$@" > "gate_$name.log" 2>&1
+  TORCHINDUCTOR_CACHE_DIR="$lane_cache/r0" "$@" > "gate_$name.log" 2>&1
   local ec=$?
   grep -E "^(SUMMARY|FAIL|GAPS)" "gate_$name.log" || {
     echo "NO SUMMARY (exit $ec)"
@@ -23,34 +23,47 @@ gate() {
     failed=$((failed + 1))
   fi
 }
+# Give each distributed rank its own Inductor cache subdir so concurrent ranks never contend on
+# shared FileLock/PyCodeCache entries while still reusing warm caches across gates in the lane.
+run_torchrun() {
+  local nproc=$1; shift
+  torchrun --nproc_per_node="$nproc" --no-python bash -c \
+    'export TORCHINDUCTOR_CACHE_DIR="$1/r${LOCAL_RANK:-0}"; shift; exec python3 "$@"' _ "$lane_cache" "$@"
+}
+run_reshard_pair() {
+  local opt=$1 dir=$2; shift 2
+  run_torchrun 4 -m heavyball.tests.test_matrix_dist --optimizer "$opt" "$@" --reshard save "$dir" &&
+    run_torchrun 2 -m heavyball.tests.test_matrix_dist --optimizer "$opt" "$@" --reshard load "$dir"
+}
 run_world4_token() {
   local tok=$1
   case "$tok" in
-    sharding) gate sharding torchrun --nproc_per_node=4 -m heavyball.tests.test_sharding;;
+    sharding) gate sharding run_torchrun 4 -m heavyball.tests.test_sharding;;
     dist:*)
       local name=${tok#dist:}
-      gate "dist_$name" torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer "$name";;
+      gate "dist_$name" run_torchrun 4 -m heavyball.tests.test_matrix_dist --optimizer "$name";;
     dist_smoke:*)
       local name=${tok#dist_smoke:}
-      gate "dist_smoke_$name" torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer "$name" --smoke;;
+      gate "dist_smoke_$name" run_torchrun 4 -m heavyball.tests.test_matrix_dist --optimizer "$name" --smoke;;
     reshard:*)
       local name=${tok#reshard:}
-      gate "reshard_$name" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --reshard save reshard_$name && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --reshard load reshard_$name";;
+      gate "reshard_$name" run_reshard_pair "$name" "reshard_$name";;
     reshard_ecc:*)
       local name=${tok#reshard_ecc:}
-      gate "reshard_${name}_bf16ecc" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --reshard save reshard_${name}_ecc && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --reshard load reshard_${name}_ecc";;
+      gate "reshard_${name}_bf16ecc" run_reshard_pair "$name" "reshard_${name}_ecc" --storage bfloat16+8;;
     reshard_mw:*)
       local name=${tok#reshard_mw:}
-      gate "reshard_${name}_mw" bash -c "set -euo pipefail; torchrun --nproc_per_node=4 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --master-weights true --reshard save reshard_${name}_mw && torchrun --nproc_per_node=2 -m heavyball.tests.test_matrix_dist --optimizer $name --storage bfloat16+8 --master-weights true --reshard load reshard_${name}_mw";;
-    stats_fsdp) gate stats_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_stats_and_summary --mesh 4;;
-    stats_hsdp) gate stats_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_stats_and_summary --mesh 2x2;;
-    observe_fsdp) gate observe_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe --mesh 4;;
-    observe_hsdp) gate observe_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe --mesh 2x2;;
-    observe_lifecycle_fsdp) gate observe_lifecycle_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe_lifecycle_dist 4;;
-    observe_lifecycle_hsdp) gate observe_lifecycle_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_observe_lifecycle_dist 2x2;;
-    sam_fsdp) gate sam_fsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_sam --mesh 4;;
-    sam_hsdp) gate sam_hsdp torchrun --nproc_per_node=4 -m heavyball.tests.test_sam --mesh 2x2;;
-    realworld_dist) gate realworld_dist torchrun --nproc_per_node=4 -m heavyball.tests.test_realworld --mode dist;;
+      gate "reshard_${name}_mw" run_reshard_pair "$name" "reshard_${name}_mw" --storage bfloat16+8 --master-weights true;;
+    stats_fsdp) gate stats_fsdp run_torchrun 4 -m heavyball.tests.test_stats_and_summary --mesh 4;;
+    stats_hsdp) gate stats_hsdp run_torchrun 4 -m heavyball.tests.test_stats_and_summary --mesh 2x2;;
+    observe_fsdp) gate observe_fsdp run_torchrun 4 -m heavyball.tests.test_observe --mesh 4;;
+    observe_hsdp) gate observe_hsdp run_torchrun 4 -m heavyball.tests.test_observe --mesh 2x2;;
+    observe_lifecycle_fsdp) gate observe_lifecycle_fsdp run_torchrun 4 -m heavyball.tests.test_observe_lifecycle_dist 4;;
+    observe_lifecycle_hsdp) gate observe_lifecycle_hsdp run_torchrun 4 -m heavyball.tests.test_observe_lifecycle_dist 2x2;;
+    sam_fsdp) gate sam_fsdp run_torchrun 4 -m heavyball.tests.test_sam --mesh 4;;
+    sam_hsdp) gate sam_hsdp run_torchrun 4 -m heavyball.tests.test_sam --mesh 2x2;;
+    realworld_dist) gate realworld_dist run_torchrun 4 -m heavyball.tests.test_realworld --mode dist;;
+    production_seams_dist) gate production_seams_dist run_torchrun 4 -m heavyball.tests.test_production_seams --mode dist --only fsdp4_AdamW_mw_compile,fsdp4_MuonAdamW_mw,dcp;;
     *) echo "unknown world4 token: $tok" >&2; failed=$((failed + 1));;
   esac
 }
@@ -73,7 +86,7 @@ contracts_fast)
   done;;
 single)
   names=("${@:2}")
-  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam realworld upstream training_tiny training_transformer_a training_transformer_b)
+  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam realworld production_seams upstream training_tiny training_transformer_a training_transformer_b)
   for name in "${names[@]}"; do
     case "$name" in
       full_step) gate full_step python3 -m heavyball.tests.test_full_step;;
@@ -94,6 +107,7 @@ single)
       constraints) gate constraints python3 -m heavyball.tests.test_constraints;;
       sam) gate sam python3 -m heavyball.tests.test_sam;;
       realworld) gate realworld python3 -m heavyball.tests.test_realworld --mode single;;
+      production_seams) gate production_seams python3 -m heavyball.tests.test_production_seams --mode single;;
       upstream) gate upstream python3 -m heavyball.tests.test_upstream;;
       training) gate training python3 -m heavyball.tests.test_training;;
       training_tiny) gate training_tiny python3 -m heavyball.tests.test_training --suite tiny;;
@@ -123,7 +137,7 @@ world4)
     run_world4_token "reshard_ecc:$name"
     run_world4_token "reshard_mw:$name"
   done
-  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp realworld_dist; do
+  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp realworld_dist production_seams_dist; do
     run_world4_token "$tok"
   done;;
 world4_part)

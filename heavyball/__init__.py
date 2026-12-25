@@ -98,7 +98,18 @@ from .optimizer import (
     store,
     transform,
 )
-from .stats import SNAT, SNAT_KEY, TRUEGRAD, StatProducer, StatsHandle, TrueGrad, attach, observe, snat_param_groups
+from .stats import (
+    SNAT,
+    SNAT_KEY,
+    TRUEGRAD,
+    StatProducer,
+    StatsHandle,
+    TrueGrad,
+    attach,
+    observe,
+    snat_param_groups,
+    truegrad_param_groups,
+)
 
 try:
     __version__: str = _dist_version("heavyball")
@@ -196,6 +207,7 @@ __all__ = [
     "attach",
     "observe",
     "snat_param_groups",
+    "truegrad_param_groups",
     "step_in_backward",
     "MODE",
     "SAM",

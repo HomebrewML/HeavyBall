@@ -440,6 +440,7 @@ def run_dist_455m_seams(only: set[str] | None = None) -> None:
 
 
 def main() -> None:
+    started = time.monotonic()
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("single", "dist"), required=True)
     parser.add_argument("--only", type=str, default="")
@@ -449,8 +450,14 @@ def main() -> None:
     if args.mode == "single":
         run_single_gpu_seams()
         passed = sum(RESULTS)
-        print(f"SUMMARY single_seams passed={passed}/{len(RESULTS)}", flush=True)
-        sys.exit(0 if passed == len(RESULTS) else 1)
+        total = len(RESULTS)
+        print(
+            f"SUMMARY single_seams passed={passed} failed={total - passed} total={total} skipped=0 "
+            f"device={torch.cuda.get_device_name()} torch={torch.__version__} mode={heavyball.MODE} "
+            f"wall_s={time.monotonic() - started:.3f}",
+            flush=True,
+        )
+        sys.exit(0 if passed == total else 1)
     else:
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group("nccl", timeout=datetime.timedelta(minutes=30))
@@ -458,8 +465,14 @@ def main() -> None:
             run_dist_455m_seams(only=only)
             if dist.get_rank() == 0:
                 passed = sum(RESULTS)
-                print(f"SUMMARY dist_seams passed={passed}/{len(RESULTS)}", flush=True)
-                rc = 0 if passed == len(RESULTS) else 1
+                total = len(RESULTS)
+                print(
+                    f"SUMMARY dist_seams passed={passed} failed={total - passed} total={total} skipped=0 "
+                    f"device={torch.cuda.get_device_name()} torch={torch.__version__} mode={heavyball.MODE} "
+                    f"wall_s={time.monotonic() - started:.3f}",
+                    flush=True,
+                )
+                rc = 0 if passed == total else 1
             else:
                 rc = 0
         finally:

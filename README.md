@@ -30,7 +30,7 @@ opt = heavyball.AdamW(
     lr=3e-4,
     weight_decay=0.1,
     storage_dtype="bfloat16+8",  # 3 B/param stochastically rounded state
-    master_weights=True,         # lossless fp32 weight accumulation in +2 B/param
+    master_weights=True,  # lossless fp32 weight accumulation in +2 B/param
 )
 
 for batch in loader:
@@ -56,7 +56,7 @@ HeavyBall runs optimizer math in `float32`/`float64` while letting you choose pe
 | Option | Bytes / Param | Behavior |
 | --- | --- | --- |
 | `storage_dtype="float32"` | 4 B / state | Full `float32` state (default) |
-| `storage_dtype="bfloat16+16"` | 4 B / state | Lossless 32-bit (`bf16` + signed `int16` residual) |
+| `storage_dtype="bfloat16+16"` | 4 B / state | Lossless 32-bit (`bf16` + 16-bit residual) |
 | `storage_dtype="bfloat16+8"` | 3 B / state | 15-bit mantissa with deterministic stochastic rounding |
 | `storage_dtype="bfloat16"` / `"float16"` | 2 B / state | 16-bit state with deterministic stochastic rounding (`float16` clamps finite range `±65504`) |
 | `master_weights=True` (`"bfloat16+16"`) | +2 B | Exact `fp32` master weights alongside live `bfloat16` weights (`state[p]["param.ecc"]`) |
@@ -97,7 +97,7 @@ dcp.load({"model": msd, "optim": osd}, checkpoint_id="ckpt/")
 set_state_dict(model, opt, model_state_dict=msd, optim_state_dict=osd)
 ```
 
-> **Tip for multi-GPU cold compile:** Reuse a persistent `TORCHINDUCTOR_CACHE_DIR` and pass `timeout=datetime.timedelta(minutes=30)` to `dist.init_process_group("nccl", ...)` when first compiling large matrix optimizers across multiple ranks.
+> **Tip for multi-GPU cold compile:** Use a persistent per-rank `TORCHINDUCTOR_CACHE_DIR` (e.g. `/cache/rank_$LOCAL_RANK`) and pass `timeout=datetime.timedelta(minutes=30)` to `dist.init_process_group("nccl", ...)` when first compiling large matrix optimizers across multiple ranks.
 
 ![HeavyBall Native PyTorch Distributed Scaling](assets/distributed_scaling.png)
 
@@ -125,12 +125,14 @@ Prototype a custom compiled transform in a few lines:
 import torch
 from heavyball import AdamW, transform
 
+
 def soft_clip(scale: float = 1.0):
     @transform()
     def step(u, leaf, state, cells):
         return scale * torch.tanh(u / scale)
 
     return step
+
 
 opt = AdamW(model.parameters(), lr=1e-3, post=(soft_clip(1.0),))
 ```
@@ -141,18 +143,22 @@ opt = AdamW(model.parameters(), lr=1e-3, post=(soft_clip(1.0),))
 # SAM with selectable normalizer ("global", "leaf", "rms", None, or custom callable)
 sam = heavyball.SAM(opt, ball=0.05, adaptive=True, normalizer="leaf")
 
+
 def closure():
     loss = model(batch)
     loss.backward()
     return loss
 
+
 loss = sam.step(closure)
 
 # Combine different optimizers across parameter groups
-opt = heavyball.SplitOpt([
-    {"params": matrix_params, "optimizer": heavyball.SOAP, "lr": 2e-3, "max_precond_dim": 1024},
-    {"params": other_params, "optimizer": heavyball.AdamW, "lr": 1e-3},
-])
+opt = heavyball.SplitOpt(
+    [
+        {"params": matrix_params, "optimizer": heavyball.SOAP, "lr": 2e-3, "max_precond_dim": 1024},
+        {"params": other_params, "optimizer": heavyball.AdamW, "lr": 1e-3},
+    ]
+)
 ```
 
 ### Streaming Backward Stepping (`step_in_backward`)
@@ -174,9 +180,8 @@ with heavyball.step_in_backward(opt):
 ```python
 with heavyball.observe(model, truegrad=True, snat=0.1, snat_abs_damping=1e-4):
     opt = heavyball.AdamW(
-        heavyball.snat_param_groups(model),  # routes SNAT-supported layers; excludes nn.Embedding
+        heavyball.snat_param_groups(model, truegrad=True),  # routes supported layers; skips custom/Embedding cleanly
         lr=1e-3,
-        second_moment=heavyball.TRUEGRAD,
         storage_dtype="bfloat16+8",
         master_weights=True,
     )
@@ -200,7 +205,7 @@ HeavyBall includes elementwise/adaptive, schedule-free/modal, orthogonal/low-ran
 - **Orthogonal, Muon, Scion & Low-Rank (14):** `Muon`, `MuonH`, `MuonAdamW`, `MuonLaProp`, `AdaMuon`, `NorMuon`, `PolarGrad`, `Scion`, `Aurora`, `Dion`, `Dion2`, `Dion3`, `SinkGD`, `APOLLO`
 - **SOAP, KL-SOAP, Shampoo & SPlus (15):** `SOAP`, `KLSOAP`, `HeavySOAP`, `HeavyKLSOAP`, `SOLP`, `HeavySOLP`, `SOAPNAdam`, `HeavySOAPNAdam`, `SOAPAdEMAMix`, `HeavySOAPAdEMAMix`, `KLShampoo`, `HeavyKLShampoo`, `Shampoo`, `OnlineKLShampoo`, `SPlus`
 - **PSGD, LATHER, SUDS & Manifolds (11):** `PSGDKron`, `PSGDPRO`, `QSGD`, `PSGDNS4`, `PSGDQuad`, `PSGDLRA`, `LATHER`, `SUDSAdamW`, `Oblique`, `SpEL`, `Mano`
-- **Wrappers & Utilities:** `SAM`, `SplitOpt`, `Optimizer`, `step_in_backward`, `observe`, `attach`, `snat_param_groups`, `TRUEGRAD`, `SNAT_KEY`, `pause_observation`, `transform`
+- **Wrappers & Utilities:** `SAM`, `SplitOpt`, `Optimizer`, `step_in_backward`, `observe`, `attach`, `snat_param_groups`, `truegrad_param_groups`, `TRUEGRAD`, `SNAT_KEY`, `pause_observation`, `transform`
 - **Constraints & Transforms:** `frob_ball`, `row_ball`, `row_sphere`, `spectral_ball`, `hyperball`, `oblique`, `spel`, `orthograd`, `cautious_wd`, `amp_clip`, `online_ema`, `relative_update`, `sign`, `grafted`, `polar_express`
 
 </details>

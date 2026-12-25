@@ -11,6 +11,7 @@ import inspect
 import itertools
 import math
 import sys
+import types
 import weakref
 from collections import OrderedDict, namedtuple
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
@@ -157,7 +158,7 @@ def _called_by_dcp_init_optim_state() -> bool:
     so HeavyBall initializes state via `init_state()` without compiling a dummy graph, mutating
     retracted weights, or failing on closure or backward-stat optimizers."""
     frame = sys._getframe(2)
-    for _ in range(4):
+    for _ in range(16):
         if frame is None:
             return False
         if (
@@ -173,7 +174,7 @@ def _dcp_wants_full_state_dict() -> bool:
     """True when `state_dict()` is invoked inside PyTorch DCP's `_get_optim_state_dict`
     with `StateDictOptions(full_state_dict=True)`."""
     frame = sys._getframe(2)
-    for _ in range(6):
+    for _ in range(16):
         if frame is None:
             return False
         if (
@@ -400,6 +401,11 @@ def decay_scale(cells: Mapping[str, Any], dtype: torch.dtype) -> Tensor:
 
 
 def compile_step(fn: Callable[..., Any], *, combo: bool = True) -> Callable[..., Any]:
+    if isinstance(fn, types.FunctionType):
+        # Give each compiled plan its own PyCodeObject so distinct optimizers / structural keys in
+        # one process don't exhaust Dynamo's shared accumulated_recompile_limit (256) on `run.__code__`,
+        # and dead plans' Dynamo cache entries can be GC'd while preserving per-plan recompile_limit.
+        fn = types.FunctionType(fn.__code__.replace(), fn.__globals__, fn.__name__, fn.__defaults__, fn.__closure__)
     if not combo:
         return torch.compile(fn, mode=MODE, fullgraph=True, dynamic=False, isolate_recompiles=True)
     options = {**MODE_OPTIONS, **COMBO}
@@ -1894,7 +1900,8 @@ class Optimizer(torch.optim.Optimizer):
                 alt = getattr(param, grad_key.name, None)
                 if alt is None:
                     raise ValueError(
-                        f"parameter of shape {tuple(param.shape)} is missing required gradient stat {grad_key.name!r}"
+                        f"parameter of shape {tuple(param.shape)} is missing required gradient stat {grad_key.name!r} "
+                        "(ensure an observer is attached and unsupported modules are routed to a separate param group)"
                     )
                 if alt.device != param.device:
                     raise ValueError(f"stat {grad_key.name!r} device must match the parameter")
@@ -1909,7 +1916,10 @@ class Optimizer(torch.optim.Optimizer):
             for sk in self._chain_reads(chain, group):
                 val = getattr(param, sk.name, None)
                 if val is None:
-                    raise ValueError(f"parameter of shape {tuple(param.shape)} is missing required stat {sk.name!r}")
+                    raise ValueError(
+                        f"parameter of shape {tuple(param.shape)} is missing required stat {sk.name!r} "
+                        "(ensure an observer is attached and unsupported modules are routed to a separate param group)"
+                    )
                 if val.device != param.device:
                     raise ValueError(f"stat {sk.name!r} device must match the parameter")
                 if sk.sharded:
