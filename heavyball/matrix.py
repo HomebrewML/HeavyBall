@@ -8,8 +8,9 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
+from torch.distributed.tensor import DTensor, Partial, Replicate, distribute_tensor
 
 from .elementwise import (
     Elementwise,
@@ -37,6 +38,7 @@ from .elementwise import (
 from .optimizer import (
     _EMPTY_STATS,
     _called_by_dcp_init_optim_state,
+    _contiguous_stride,
     arguments,
     batch_view,
     checked,
@@ -67,7 +69,7 @@ from .optimizer import (
     wide_of,
     write_modal,
 )
-from .sharding import reduce_shards
+from .sharding import is_shard, layout, reduce_shards, world
 
 # Five-iteration polynomial coefficients for Newton-Schulz (Muon) and Polar Express (Dion2/3).
 NEWTON_SCHULZ = (
@@ -2220,13 +2222,15 @@ def _row_norm_init(param, grad, group, dtype):
             else raw_p.new_zeros((raw_p.shape[0], 1), dtype=torch.float64)
         )
         partial_pl = [
-            Shard(0) if (isinstance(pl, Shard) and pl.dim == 0) else (Partial("sum") if isinstance(pl, Shard) else pl)
+            pl if (is_shard(pl) and pl.dim == 0) else (Partial("sum") if is_shard(pl) else pl)
             for pl in param.placements
         ]
-        target_pl = [Shard(0) if (isinstance(pl, Shard) and pl.dim == 0) else Replicate() for pl in param.placements]
+        target_pl = [pl if (is_shard(pl) and pl.dim == 0) else Replicate() for pl in param.placements]
         sq_dt = DTensor.from_local(
             local_sq, param.device_mesh, partial_pl, run_check=False, shape=(param.shape[0], 1), stride=(1, 1)
-        ).redistribute(param.device_mesh, target_pl)
+        )
+        if partial_pl != target_pl:
+            sq_dt = sq_dt.redistribute(param.device_mesh, target_pl)
         return {"init_row_norm": sq_dt.sqrt().to(dtype)}
     p = param.detach().to(dtype)
     return {"init_row_norm": _row_norm(p, flat_dim=1) if p.numel() else p.new_zeros((p.shape[0], 1))}
@@ -2242,7 +2246,8 @@ def _row_constraint(name, radius, eps_in, *, ball):
     @transform(*keys, init=init, wide=wide_keys, retract=True)
     def constraint(p, leaf, state, cells):
         min_ndim = 3 if leaf.batched else 2
-        if p.ndim < min_ndim or p.numel() == 0:
+        row_dim = 1 if leaf.batched else 0
+        if p.ndim < min_ndim or p.shape[row_dim] == 0:
             return p
         flat = p.flatten(2 if leaf.batched else 1)
         cap = promote(state["init_row_norm"]) if cap_f is None else cap_f
@@ -2304,6 +2309,8 @@ def mano(u, leaf, state, cells):
     """Mano (arXiv:2601.23000): project momentum onto the tangent space of the alternating column/row
     unit sphere and normalize along that axis, rescaled to RMS 0.2."""
     p, dtype = promote(leaf.param), u.dtype
+    if p.ndim < (3 if leaf.batched else 2):
+        return u
     flat_dim = 2 if leaf.batched else 1
     d = (1 if leaf.batched else 0) + cells["mano_dim"]
     pf, uf = p.flatten(flat_dim), u.flatten(flat_dim)
@@ -2326,6 +2333,8 @@ def oblique(u, leaf, state, cells):
     apply the decoupled step, and project each column back onto the unit sphere. Exact under `Shard(0)`
     and extreme finite scales, packing dim-0 dot products into a single collective for non-fp64."""
     p, dtype = promote(leaf.param), u.dtype
+    if p.ndim < (3 if leaf.batched else 2):
+        return p * decay_scale(cells, p.dtype) - scalar(cells, "lr", p.dtype) * u.to(p.dtype)
     flat_dim = 2 if leaf.batched else 1
     w, v, eps_val = p.flatten(flat_dim), u.flatten(flat_dim), scalar(cells, "eps", dtype)
     if dtype is not torch.float64:
@@ -2351,6 +2360,8 @@ def spel(u, leaf, state, cells):
     """SpEL (arXiv:2601.21487): the EMA's unscaled Newton-Schulz factor, the decoupled step, and the
     parameter projected back onto the Stiefel manifold by the same iteration."""
     p, dtype = promote(leaf.param), u.dtype
+    if p.ndim < (3 if leaf.batched else 2):
+        return p * decay_scale(cells, p.dtype) - scalar(cells, "lr", p.dtype) * u.to(p.dtype)
     flat_dim = 2 if leaf.batched else 1
     ns_dtype = _ns_dtype(leaf, u)
     lr = scalar(cells, "lr", dtype)
@@ -3061,7 +3072,46 @@ class SPlus(Modal):
             denom = 1.0 - ema_rate**step_val if step_val > 0.0 else 1.0
             write_modal(param, promote(ema_target) / max(denom, 1e-30))
         elif "param_buffer" in saved:
-            write_modal(param, saved.pop("param_buffer"))
+            write_modal(param, local(saved.pop("param_buffer")))
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        if not (dist.is_initialized() and world() > 1):
+            return
+        for group in self.param_groups:
+            if group.get("train_mode", True) is not False:
+                continue
+            for p in group["params"]:
+                if not isinstance(p, DTensor):
+                    continue
+                lay = layout(p)
+                if lay.mesh_group is None or len(lay.mesh_ranks) <= 1:
+                    continue
+                pg = dist.distributed_c10d._resolve_process_group(lay.mesh_group)
+                st_p = self.state[p]
+                pb = st_p.get("param_buffer")
+                has_plain_full = (
+                    isinstance(pb, Tensor) and not isinstance(pb, DTensor) and tuple(pb.shape) == tuple(p.shape)
+                )
+                flag = torch.tensor([int(has_plain_full)], device=p.device)
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pg)
+                if not flag.item():
+                    continue
+                full = (
+                    pb.detach().to(device=p.device, dtype=wide(p.dtype)).contiguous()
+                    if has_plain_full
+                    else torch.empty(p.shape, dtype=wide(p.dtype), device=p.device)
+                )
+                dist.broadcast(full, src=lay.mesh_ranks[0], group=pg)
+                shard = full[lay.local_slice].contiguous()
+                st_p["param_buffer"] = DTensor.from_local(
+                    shard,
+                    p.device_mesh,
+                    p.placements,
+                    run_check=False,
+                    shape=p.shape,
+                    stride=_contiguous_stride(tuple(p.shape)),
+                )
 
 
 # ---- Dion / Dion2 / Dion3 (arXiv:2504.05295 / 2608.11612)
@@ -3151,7 +3201,7 @@ class Dion(Matrix):
         eps: float = 1e-8,
         rank: int | None = None,
         rank_fraction: float = 0.25,
-        adjust_lr: Literal["spectral_norm", "frobenius_norm"] | None = "spectral_norm",
+        adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
         **options: Any,
     ) -> None:
         _dion_lr_scale(1, 1, adjust_lr)
@@ -3250,7 +3300,7 @@ class Dion2(Matrix):
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
         eps: float = 1e-8,
-        adjust_lr: Literal["spectral_norm", "frobenius_norm"] | None = "spectral_norm",
+        adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
         use_polar_express: bool = True,
         **options: Any,
     ) -> None:
@@ -3273,7 +3323,7 @@ class Dion3(Matrix):
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
         eps: float = 1e-8,
-        adjust_lr: Literal["spectral_norm", "frobenius_norm"] | None = "spectral_norm",
+        adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
         use_polar_express: bool = True,
         **options: Any,
     ) -> None:

@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import traceback
+import warnings
 from typing import Any
 
 import torch
@@ -457,6 +458,148 @@ def test_single_wave2_regressions() -> None:
             for p in m_seq.parameters()
         )
     check("observe() fires hooks on already-compiled-and-run nn.Sequential", obs_ok)
+
+    # 6. Composable post=oblique / post=spel / pre=mano on mixed 0-D / 1-D / 2-D / 3-D params.
+    from heavyball.matrix import mano as _mano
+
+    for cname, kw in (
+        ("post=oblique", dict(post=heavyball.oblique)),
+        ("post=spel", dict(post=heavyball.spel)),
+        ("pre=mano", dict(pre=_mano)),
+    ):
+        ps_mix = [
+            nn.Parameter(torch.tensor(1.0, device=DEVICE)),
+            nn.Parameter(torch.randn(8, device=DEVICE)),
+            nn.Parameter(torch.randn(8, 6, device=DEVICE)),
+            nn.Parameter(torch.randn(2, 4, 6, device=DEVICE)),
+        ]
+        opt_mix = heavyball.AdamW(ps_mix, lr=1e-2, **kw)
+        for _ in range(2):
+            for p_m in ps_mix:
+                p_m.grad = torch.randn_like(p_m) * 0.1
+            opt_mix.step()
+        check(f"composable {cname} on 0D/1D/2D/3D params", all(torch.isfinite(p_m).all().item() for p_m in ps_mix))
+
+    # 7. step_in_backward + CosineAnnealingLR emits zero spurious ordering warnings and rejects fp16 master_weights.
+    m_bk = nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+    opt_bk = heavyball.AdamW(m_bk.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True)
+    sched_bk = torch.optim.lr_scheduler.CosineAnnealingLR(opt_bk, T_max=4, eta_min=1e-4)
+    x_bk = torch.randn(4, 16, device=DEVICE, dtype=torch.bfloat16)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with heavyball.step_in_backward(opt_bk):
+            m_bk(x_bk).float().square().mean().backward()
+            sched_bk.step()
+            lr_after_1 = opt_bk.param_groups[0]["lr"]
+            m_bk(x_bk).float().square().mean().backward()
+            sched_bk.step()
+            lr_after_2 = opt_bk.param_groups[0]["lr"]
+    lr_warns = [str(w.message) for w in caught if "optimizer.step" in str(w.message)]
+    check(
+        "step_in_backward + CosineAnnealingLR zero warnings & advances LR",
+        not lr_warns and lr_after_1 < 1e-2 and lr_after_2 < lr_after_1,
+        f"warns={lr_warns} lr={lr_after_1:.5f}->{lr_after_2:.5f}",
+    )
+
+    # 8. SplitOpt & SAM eval() atomicity (no partial mutation) and add_param_group semantics.
+    p_a = nn.Parameter(torch.ones(4, device=DEVICE))
+    p_b = nn.Parameter(torch.ones(4, device=DEVICE))
+    sp_m = heavyball.SplitOpt(
+        [
+            {"params": [p_a], "optimizer": heavyball.AdamW, "lr": 0.1},
+            {"params": [p_b], "optimizer": heavyball.SFAdamW, "lr": 0.1},
+        ]
+    )
+    p_a.grad, p_b.grad = torch.ones_like(p_a), torch.ones_like(p_b)
+    sp_m.step()
+    sp_m.eval()
+    snap_a = p_a.detach().clone()
+    p_a.grad, p_b.grad = torch.ones_like(p_a), torch.ones_like(p_b)
+    sp_eval_raised = False
+    try:
+        sp_m.step()
+    except RuntimeError:
+        sp_eval_raised = True
+    check(
+        "SplitOpt[AdamW,SFAdamW] eval() rejects atomically without mutating AdamW",
+        sp_eval_raised and torch.equal(p_a, snap_a),
+    )
+
+    p_c = nn.Parameter(torch.ones(4, device=DEVICE))
+    sp_add = heavyball.SplitOpt([{"params": [p_c], "optimizer": heavyball.AdamW, "lr": 0.1}])
+    p_d = nn.Parameter(torch.ones(4, device=DEVICE))
+    missing_opt_rejected = False
+    try:
+        sp_add.add_param_group({"params": [p_d]})
+    except ValueError:
+        missing_opt_rejected = True
+    sp_add.add_param_group({"params": [p_d], "optimizer": heavyball.SGD, "lr": 0.1, "beta": 0.0})
+    snap_d = p_d.detach().clone()
+    p_c.grad, p_d.grad = torch.ones_like(p_c), torch.ones_like(p_d)
+    sp_add.step()
+    check(
+        "SplitOpt.add_param_group rejects missing optimizer & steps valid added group",
+        missing_opt_rejected and not torch.equal(p_d, snap_d) and p_d in sp_add.state,
+    )
+
+    p_s1 = nn.Parameter(torch.ones(4, device=DEVICE))
+    p_s2 = nn.Parameter(torch.ones(4, device=DEVICE))
+    sam_add = heavyball.SAM(heavyball.SFAdamW([p_s1], lr=0.1), ball=0.05)
+    sam_add.add_param_group({"params": [p_s2], "lr": 0.1})
+
+    def _sam_cl() -> torch.Tensor:
+        sam_add.zero_grad(set_to_none=True)
+        ls = (p_s1.square() + p_s2.square()).sum()
+        ls.backward()
+        return ls
+
+    snap_s2 = p_s2.detach().clone()
+    sam_add.step(_sam_cl)
+    sam_stepped_s2 = not torch.equal(p_s2, snap_s2)
+    sam_add.eval()
+    closure_ran = False
+
+    def _sam_eval_cl() -> torch.Tensor:
+        nonlocal closure_ran
+        closure_ran = True
+        return _sam_cl()
+
+    sam_eval_raised = False
+    try:
+        sam_add.step(_sam_eval_cl)
+    except RuntimeError:
+        sam_eval_raised = True
+    check(
+        "SAM.add_param_group steps added group & SAM eval() raises before closure",
+        sam_stepped_s2 and sam_eval_raised and not closure_ran,
+    )
+
+    # 9. Tied weights + model.zero_grad(True/False) 10-step stress + multi-layer act_ckpt observe oracle.
+    class _TiedObsLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(16, 8)
+            self.h1 = nn.Linear(8, 8, bias=False)
+            self.h2 = nn.Linear(8, 8, bias=False)
+            self.h2.weight = self.h1.weight
+            self.head = nn.Linear(8, 16, bias=False)
+            self.head.weight = self.emb.weight
+
+        def forward(self, idx: torch.Tensor) -> torch.Tensor:
+            return self.head(self.h2(F.gelu(self.h1(self.emb(idx)))))
+
+    m_ti = _TiedObsLM().to(DEVICE)
+    opt_ti = heavyball.AdamW(heavyball.snat_param_groups(m_ti, truegrad=True), lr=1e-3)
+    toks_ti = torch.randint(0, 16, (4, 6), device=DEVICE)
+    with heavyball.observe(m_ti, truegrad=True, snat=0.1):
+        for step_i in range(10):
+            m_ti.zero_grad(set_to_none=(step_i % 2 == 0))
+            m_ti(toks_ti).square().mean().backward()
+            opt_ti.step()
+    check(
+        "tied weights + model.zero_grad(True/False) 10 steps under observe(TG+SNAT)",
+        all(torch.isfinite(p_t).all().item() for p_t in m_ti.parameters()),
+    )
 
 
 def test_dist_realworld() -> None:
@@ -911,6 +1054,133 @@ def test_dist_realworld() -> None:
                 bool(ok_ev.item()),
                 f"dtensor={all_dtensor} diff_fresh={diff_fresh:.2e} diff_eval={diff_eval:.2e}",
             )
+    dist.barrier()
+
+    # 9. FSDP2 Modal (SFAdamW + SPlus) eval() + DCP full_state_dict=True reload -> train() must be bit-exact.
+    for cls_name, cls in (("SFAdamW", heavyball.SFAdamW), ("SPlus", heavyball.SPlus)):
+        torch.manual_seed(37)
+        m_sp1 = nn.Sequential(nn.Linear(16, 16), nn.Tanh(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+        fully_shard(m_sp1[0], mesh=mesh)
+        fully_shard(m_sp1, mesh=mesh)
+        o_sp1 = cls(m_sp1.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True)
+        xs_sp = [
+            torch.randn(
+                4, 16, device=DEVICE, dtype=torch.bfloat16, generator=torch.Generator(DEVICE).manual_seed(400 + i)
+            )
+            for i in range(4)
+        ]
+        for i in range(2):
+            o_sp1.zero_grad(set_to_none=True)
+            m_sp1(xs_sp[i]).float().square().mean().backward()
+            o_sp1.step()
+        o_sp1.eval()
+        sp_save = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        sp_msd = get_model_state_dict(m_sp1, options=sp_save)
+        sp_osd = get_optimizer_state_dict(m_sp1, o_sp1, options=sp_save)
+        o_sp1.train()
+        for i in range(2, 4):
+            o_sp1.zero_grad(set_to_none=True)
+            m_sp1(xs_sp[i]).float().square().mean().backward()
+            o_sp1.step()
+        torch.manual_seed(199)
+        m_sp2 = nn.Sequential(nn.Linear(16, 16), nn.Tanh(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+        fully_shard(m_sp2[0], mesh=mesh)
+        fully_shard(m_sp2, mesh=mesh)
+        o_sp2 = cls(m_sp2.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True)
+        sp_load = StateDictOptions(full_state_dict=True, broadcast_from_rank0=True)
+        set_model_state_dict(m_sp2, sp_msd if rank == 0 else {}, options=sp_load)
+        set_optimizer_state_dict(m_sp2, o_sp2, optim_state_dict=sp_osd if rank == 0 else {}, options=sp_load)
+        o_sp2.train()
+        for i in range(2, 4):
+            o_sp2.zero_grad(set_to_none=True)
+            m_sp2(xs_sp[i]).float().square().mean().backward()
+            o_sp2.step()
+        sp_gap = max(
+            (a.full_tensor().float() - b.full_tensor().float()).abs().max().item()
+            for a, b in zip(m_sp1.parameters(), m_sp2.parameters())
+        )
+        sp_ok = torch.tensor([int(sp_gap == 0.0)], device=DEVICE)
+        dist.all_reduce(sp_ok, op=dist.ReduceOp.MIN)
+        check(
+            f"FSDP2 {cls_name} eval() DCP full_state_dict reload -> train() bit-exact",
+            bool(sp_ok.item()),
+            f"gap={sp_gap:.2e}",
+        )
+    dist.barrier()
+
+    # 10. FSDP2 step_in_backward + CosineAnnealingLR matches opt.step() bit-for-bit with zero warnings.
+    torch.manual_seed(41)
+    m_ref_sb = nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+    m_sb = nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+    m_sb.load_state_dict(m_ref_sb.state_dict())
+    for mod_sb in (m_ref_sb, m_sb):
+        fully_shard(mod_sb[0], mesh=mesh)
+        fully_shard(mod_sb, mesh=mesh)
+    o_ref_sb = heavyball.AdamW(
+        m_ref_sb.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True, caution=True
+    )
+    o_sb = heavyball.AdamW(m_sb.parameters(), lr=1e-2, storage_dtype="bfloat16+8", master_weights=True, caution=True)
+    sc_ref = torch.optim.lr_scheduler.CosineAnnealingLR(o_ref_sb, T_max=5)
+    sc_sb = torch.optim.lr_scheduler.CosineAnnealingLR(o_sb, T_max=5)
+    with warnings.catch_warnings(record=True) as sb_caught:
+        warnings.simplefilter("always")
+        with heavyball.step_in_backward(o_sb):
+            for s in range(3):
+                x_sb = torch.randn(
+                    4,
+                    16,
+                    device=DEVICE,
+                    dtype=torch.bfloat16,
+                    generator=torch.Generator(DEVICE).manual_seed(500 + s + rank),
+                )
+                o_ref_sb.zero_grad(set_to_none=True)
+                m_ref_sb(x_sb).float().square().mean().backward()
+                o_ref_sb.step()
+                sc_ref.step()
+                m_sb(x_sb).float().square().mean().backward()
+                sc_sb.step()
+    sb_warns = [str(w.message) for w in sb_caught if "optimizer.step" in str(w.message)]
+    sb_freed = all(p.grad is None for p in m_sb.parameters())
+    sb_gap = max(
+        (a.full_tensor().float() - b.full_tensor().float()).abs().max().item()
+        for a, b in zip(m_ref_sb.parameters(), m_sb.parameters())
+    )
+    sb_ok = torch.tensor([int(not sb_warns and sb_freed and sb_gap == 0.0)], device=DEVICE)
+    dist.all_reduce(sb_ok, op=dist.ReduceOp.MIN)
+    check(
+        "FSDP2 step_in_backward + CosineAnnealingLR matches opt.step() bit-exact",
+        bool(sb_ok.item()),
+        f"warns={len(sb_warns)} freed={sb_freed} gap={sb_gap:.2e}",
+    )
+    dist.barrier()
+
+    # 11. FSDP2 observe(TG+SNAT) + model.zero_grad(set_to_none=True & False) + un-cleared SNAT still raises loudly.
+    torch.manual_seed(43)
+    m_mz = nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 8)).to(DEVICE)
+    fully_shard(m_mz[0], mesh=mesh)
+    fully_shard(m_mz, mesh=mesh)
+    o_mz = heavyball.AdamW(heavyball.snat_param_groups(m_mz, truegrad=True), lr=1e-3)
+    x_mz = torch.randn(4, 16, device=DEVICE)
+    mz_ok = True
+    snat_unzeroed_raised = False
+    with heavyball.observe(m_mz, truegrad=True, snat=0.1):
+        for set_none in (True, True, False, False, True, False):
+            m_mz.zero_grad(set_to_none=set_none)
+            m_mz(x_mz).square().mean().backward()
+            o_mz.step()
+        mz_ok = all(torch.isfinite(p.to_local()).all().item() for p in m_mz.parameters())
+        # Without zero_grad(), a second backward MUST still raise loudly on SNAT!
+        try:
+            m_mz(x_mz).square().mean().backward()
+        except RuntimeError as exc:
+            snat_unzeroed_raised = "SNAT cannot accumulate" in str(exc)
+    mz_flag = torch.tensor([int(mz_ok and snat_unzeroed_raised)], device=DEVICE)
+    dist.all_reduce(mz_flag, op=dist.ReduceOp.MIN)
+    check(
+        "FSDP2 observe(TG+SNAT) + model.zero_grad(True/False) & un-cleared SNAT rejection",
+        bool(mz_flag.item()),
+        f"finite={mz_ok} unzeroed_raised={snat_unzeroed_raised}",
+    )
     dist.barrier()
 
 

@@ -220,7 +220,7 @@ Released under the [BSD-2-Clause License](LICENSE). If you use HeavyBall in your
 @software{nestler2026heavyball,
   author  = {Nestler, Lucas and {HomebrewML contributors}},
   title   = {HeavyBall},
-  version = {4.0.0},
+  version = {4.0.1},
   year    = {2026},
   url     = {https://github.com/HomebrewML/HeavyBall},
   license = {BSD-2-Clause}

@@ -14,15 +14,21 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed._functional_collectives import all_gather_tensor, all_to_all_single, wait_tensor
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 
 _FLAT_GROUP_CACHE: dict[tuple[int, tuple[int, ...]], str] = {}
 
 
+def is_shard(placement: Any) -> bool:
+    """True for PyTorch `Shard` and 2D FSDP2+TP `_StridedShard` placements."""
+    return isinstance(placement, (Shard, _StridedShard))
+
+
 def reduce_shards(local_val: Tensor, template: Tensor, op: str = "sum") -> Tensor:
-    """Reduce a scalar local tensor across `template`'s `Shard` dimensions (`"sum"` or `"max"`)."""
+    """Reduce a scalar local tensor across `template`'s `Shard`/`_StridedShard` dimensions (`"sum"` or `"max"`)."""
     if not isinstance(template, DTensor):
         return local_val
-    partial = [Partial(op) if isinstance(pl, Shard) else pl for pl in template.placements]
+    partial = [Partial(op) if is_shard(pl) else pl for pl in template.placements]
     return (
         DTensor.from_local(local_val.reshape(1), template.device_mesh, partial, run_check=False)
         .full_tensor()
@@ -79,6 +85,53 @@ def _box_slice(box: tuple[tuple[int, int], ...]) -> tuple[slice, ...]:
     return tuple(slice(a, b) for a, b in box)
 
 
+def _slice_intervals(intervals: Sequence[tuple[int, int]], start: int, end: int) -> list[tuple[int, int]]:
+    """Slice local coordinate range `[start, end)` out of ordered global `[a, b)` intervals."""
+    out: list[tuple[int, int]] = []
+    pos = 0
+    for a, b in intervals:
+        length = b - a
+        lo = max(start, pos)
+        hi = min(end, pos + length)
+        if hi > lo:
+            off = a - pos
+            if out and out[-1][1] == lo + off:
+                out[-1] = (out[-1][0], hi + off)
+            else:
+                out.append((lo + off, hi + off))
+        pos += length
+    return out
+
+
+def _chunk_intervals(intervals: Sequence[tuple[int, int]], num_chunks: int) -> list[list[tuple[int, int]]]:
+    """Match PyTorch `Shard._custom_chunk(tensor, num_chunks)` symbolically on global `[a, b)` intervals."""
+    total = sum(b - a for a, b in intervals)
+    chunk_size = math.ceil(total / num_chunks) if total > 0 else 0
+    return [
+        _slice_intervals(intervals, min(total, i * chunk_size), min(total, (i + 1) * chunk_size))
+        for i in range(num_chunks)
+    ]
+
+
+def _apply_placement_intervals(
+    intervals: Sequence[tuple[int, int]], placement: Any, num_chunks: int, coord: int
+) -> list[tuple[int, int]]:
+    """Apply `Shard` or `_StridedShard` to an axis's global `[a, b)` intervals for mesh coordinate `coord`."""
+    if isinstance(placement, _StridedShard):
+        sf = int(placement.split_factor)
+        first = _chunk_intervals(intervals, sf)
+        second = [_chunk_intervals(piece, num_chunks) for piece in first]
+        merged: list[tuple[int, int]] = []
+        for j in range(sf):
+            for a, b in second[j][coord]:
+                if merged and merged[-1][1] == a:
+                    merged[-1] = (merged[-1][0], b)
+                else:
+                    merged.append((a, b))
+        return merged
+    return _chunk_intervals(intervals, num_chunks)[coord]
+
+
 @dataclass(frozen=True, slots=True)
 class Layout:
     """Exact shard geometry of a plain `Tensor` or `DTensor` on any PyTorch `DeviceMesh`."""
@@ -89,12 +142,13 @@ class Layout:
     coords: dict[int, tuple[int, ...]]
     index: int
     shard_groups: tuple[str, ...] = ()
-    dim0_group: str | None = None
+    dim0_groups: tuple[str, ...] = ()
     shard_tensor_dims: tuple[int, ...] = ()
     axis_ranges: tuple[tuple[tuple[int, int], ...], ...] = ()
     mesh_ranks: tuple[int, ...] = ()
     mesh_group: str | None = None
     shard_flat_group: str | None = None
+    has_strided: bool = False
 
     @property
     def local_box(self) -> tuple[tuple[int, int], ...]:
@@ -161,9 +215,9 @@ def layout(param: Tensor) -> Layout:
     ranks = mesh.mesh
     mesh_ranks = tuple(int(r) for r in ranks.flatten().tolist())
     placements = tuple(param.placements)
-    if not all(isinstance(p, (Shard, Replicate)) for p in placements):
-        raise ValueError(f"unsupported placements {placements}: expected Shard or Replicate")
-    shard_mesh_dims = tuple(m_dim for m_dim, p in enumerate(placements) if isinstance(p, Shard))
+    if not all(is_shard(p) or isinstance(p, Replicate) for p in placements):
+        raise ValueError(f"unsupported placements {placements}: expected Shard, _StridedShard, or Replicate")
+    shard_mesh_dims = tuple(m_dim for m_dim, p in enumerate(placements) if is_shard(p))
     mesh_group = _flat_group_name(mesh)
     if not shard_mesh_dims:
         return Layout(
@@ -175,34 +229,46 @@ def layout(param: Tensor) -> Layout:
             mesh_ranks=mesh_ranks,
             mesh_group=mesh_group,
         )
-    shard_tensor_dims = tuple(placements[m_dim].dim for m_dim in shard_mesh_dims)
-    if len(set(shard_tensor_dims)) != len(shard_tensor_dims) or any(
-        td < 0 or td >= len(shape) for td in shard_tensor_dims
-    ):
+    mesh_tensor_dims = tuple(placements[m_dim].dim for m_dim in shard_mesh_dims)
+    if any(td < 0 or td >= len(shape) for td in mesh_tensor_dims):
         raise ValueError(f"unsupported Shard placements {placements} for shape {shape}")
+    shard_tensor_dims = tuple(dict.fromkeys(mesh_tensor_dims))
+    has_strided = any(isinstance(placements[m_dim], _StridedShard) for m_dim in shard_mesh_dims)
     rep_mesh_dims = tuple(m_dim for m_dim in range(ranks.ndim) if m_dim not in shard_mesh_dims)
-    axis_ranges = tuple(
-        tuple(
-            (
-                min(shape[t_dim], i * math.ceil(shape[t_dim] / ranks.shape[m_dim])),
-                min(shape[t_dim], (i + 1) * math.ceil(shape[t_dim] / ranks.shape[m_dim])),
-            )
-            for i in range(ranks.shape[m_dim])
-        )
-        for m_dim, t_dim in zip(shard_mesh_dims, shard_tensor_dims)
-    )
     shard_grid = tuple(ranks.shape[m_dim] for m_dim in shard_mesh_dims)
-    t_dim_to_pos = {t_dim: pos for pos, t_dim in enumerate(shard_tensor_dims)}
     perm_ranks = ranks.permute(*shard_mesh_dims, *rep_mesh_dims)
     boxes_list: list[tuple[tuple[int, int], ...]] = []
     holders_list: list[tuple[int, ...]] = []
     for g_coord in itertools.product(*map(range, shard_grid)):
-        box = tuple(
-            axis_ranges[t_dim_to_pos[axis]][g_coord[t_dim_to_pos[axis]]] if axis in t_dim_to_pos else (0, shape[axis])
-            for axis in range(len(shape))
-        )
-        boxes_list.append(box)
+        axis_ivs: list[list[tuple[int, int]]] = [[(0, s)] for s in shape]
+        for m_dim, c in zip(shard_mesh_dims, g_coord):
+            pl = placements[m_dim]
+            axis_ivs[pl.dim] = _apply_placement_intervals(axis_ivs[pl.dim], pl, ranks.shape[m_dim], c)
+        box_axes: list[tuple[int, int]] = []
+        for ivs in axis_ivs:
+            if not ivs:
+                box_axes.append((0, 0))
+            elif len(ivs) == 1:
+                box_axes.append(ivs[0])
+            else:
+                raise ValueError(f"unsupported non-contiguous shard placements {placements} for shape {shape}")
+        boxes_list.append(tuple(box_axes))
         holders_list.append(tuple(int(r) for r in perm_ranks[g_coord].flatten().tolist()))
+    if sum(math.prod(_box_shape(b)) for b in boxes_list) != math.prod(shape):
+        raise ValueError(f"placements {placements} do not form an exact partition of shape {shape}")
+    if not has_strided and len(shard_mesh_dims) == len(shard_tensor_dims):
+        axis_ranges: tuple[tuple[tuple[int, int], ...], ...] = tuple(
+            tuple(
+                (
+                    min(shape[t_dim], i * math.ceil(shape[t_dim] / ranks.shape[m_dim])),
+                    min(shape[t_dim], (i + 1) * math.ceil(shape[t_dim] / ranks.shape[m_dim])),
+                )
+                for i in range(ranks.shape[m_dim])
+            )
+            for m_dim, t_dim in zip(shard_mesh_dims, shard_tensor_dims)
+        )
+    else:
+        axis_ranges = ()
     coords = {
         int(ranks[idx]): tuple(idx[d] for d in rep_mesh_dims) for idx in itertools.product(*map(range, ranks.shape))
     }
@@ -219,7 +285,7 @@ def layout(param: Tensor) -> Layout:
             f"local shard shape {actual_local} differs from expected {placements} chunking {expected_local}"
         )
     shard_groups = tuple(mesh.get_group(d).group_name for d in shard_mesh_dims)
-    dim0_group = shard_groups[t_dim_to_pos[0]] if 0 in t_dim_to_pos else None
+    dim0_groups = tuple(sg for m_dim, sg in zip(shard_mesh_dims, shard_groups) if placements[m_dim].dim == 0)
     shard_flat_group = _submesh_flat_group_name(mesh, shard_mesh_dims)
     return Layout(
         shape=shape,
@@ -228,12 +294,13 @@ def layout(param: Tensor) -> Layout:
         coords=coords,
         index=index,
         shard_groups=shard_groups,
-        dim0_group=dim0_group,
+        dim0_groups=dim0_groups,
         shard_tensor_dims=shard_tensor_dims,
         axis_ranges=axis_ranges,
         mesh_ranks=mesh_ranks,
         mesh_group=mesh_group,
         shard_flat_group=shard_flat_group,
+        has_strided=has_strided,
     )
 
 
@@ -293,27 +360,16 @@ def _reassemble(lay: Layout, pieces: Sequence[Tensor | None]) -> Tensor:
         piece = pieces[0]
         assert piece is not None
         return piece.view(lay.shape)
+    live = [(lay.boxes[s], p) for s, p in enumerate(pieces) if p is not None]
+    if len(live) == 1:
+        return live[0][1].view(lay.shape)
+    live.sort(key=lambda item: tuple(item[0][td][0] for td in lay.shard_tensor_dims))
     if len(lay.shard_tensor_dims) == 1:
-        t_dim = lay.shard_tensor_dims[0]
-        live = [p for p in pieces if p is not None]
-        return live[0] if len(live) == 1 else torch.cat(live, dim=t_dim)
-    # Multi-axis sharding (e.g. 2D FSDP+TP): fold non-empty pieces from innermost to outermost sharded axis.
-    active_per_axis = [[i for i, (a, b) in enumerate(rngs) if b > a] for rngs in lay.axis_ranges]
-    grid = tuple(len(rngs) for rngs in lay.axis_ranges)
-    strides: list[int] = []
-    acc = 1
-    for sz in reversed(grid):
-        strides.append(acc)
-        acc *= sz
-    strides.reverse()
-    cur: list[Tensor] = []
-    for coord in itertools.product(*active_per_axis):
-        s_idx = sum(c * st for c, st in zip(coord, strides))
-        piece = pieces[s_idx]
-        assert piece is not None
-        cur.append(piece)
-    for t_dim, active in zip(reversed(lay.shard_tensor_dims), reversed(active_per_axis)):
-        k = len(active)
+        return torch.cat([p for _, p in live], dim=lay.shard_tensor_dims[0])
+    # Multi-axis sharding (e.g. 2D FSDP+TP): fold sorted non-empty pieces from innermost to outermost axis.
+    counts = [len({box[td][0] for box, _ in live}) for td in lay.shard_tensor_dims]
+    cur = [p for _, p in live]
+    for t_dim, k in zip(reversed(lay.shard_tensor_dims), reversed(counts)):
         if k > 1:
             cur = [torch.cat(cur[i : i + k], dim=t_dim) for i in range(0, len(cur), k)]
     return cur[0]
@@ -489,7 +545,8 @@ class _GroupedExchange:
             else:
                 grouped.setdefault((dom[0], dom[1]), []).append(i)
         self._groups: list[tuple[list[int], Exchange]] = []
-        for grp, members in sorted(grouped):
+        # Launch larger meshes before disjoint smaller sub-meshes so mixed 1D+2D models never invert collective order.
+        for grp, members in sorted(grouped, key=lambda item: (-len(item[1]), item[1], item[0])):
             idxs = grouped[(grp, members)]
             sub_layouts = [self.layouts[i] for i in idxs]
             sub_owners = [self.owners[i] for i in idxs]
@@ -575,7 +632,7 @@ class AllGatherExchange:
         for leaf, lay in enumerate(self.layouts):
             if lay.replicated or not lay.shard_groups:
                 fulls[leaf] = locals[leaf].to(dt[leaf]).view(lay.shape)
-            elif lay.shard_tensor_dims == (0,) and len(lay.shard_groups) == 1:
+            elif lay.shard_tensor_dims == (0,) and len(lay.shard_groups) == 1 and not lay.has_strided:
                 packed_dim0.setdefault((lay.shard_groups[0], dt[leaf]), []).append(leaf)
             else:
                 general.append(leaf)
@@ -609,14 +666,27 @@ class AllGatherExchange:
         for leaf in general:
             lay = self.layouts[leaf]
             x = locals[leaf].to(dt[leaf])
-            for t_dim, rngs, sg in zip(lay.shard_tensor_dims, lay.axis_ranges, lay.shard_groups):
-                max_len = max(b - a for a, b in rngs)
-                moved = x.movedim(t_dim, 0).contiguous()
-                if moved.shape[0] < max_len:
-                    moved = torch.cat([moved, moved.new_zeros((max_len - moved.shape[0], *moved.shape[1:]))], dim=0)
-                gathered = wait_tensor(all_gather_tensor(moved, 0, sg))[: lay.shape[t_dim]]
-                x = gathered.movedim(0, t_dim).contiguous()
-            fulls[leaf] = x.view(lay.shape)
+            if lay.axis_ranges:
+                for t_dim, rngs, sg in zip(lay.shard_tensor_dims, lay.axis_ranges, lay.shard_groups):
+                    max_len = max(b - a for a, b in rngs)
+                    moved = x.movedim(t_dim, 0).contiguous()
+                    if moved.shape[0] < max_len:
+                        moved = torch.cat([moved, moved.new_zeros((max_len - moved.shape[0], *moved.shape[1:]))], dim=0)
+                    gathered = wait_tensor(all_gather_tensor(moved, 0, sg))[: lay.shape[t_dim]]
+                    x = gathered.movedim(0, t_dim).contiguous()
+                fulls[leaf] = x.view(lay.shape)
+            else:
+                assert lay.shard_flat_group is not None
+                max_numel = max(math.prod(_box_shape(b)) for b in lay.boxes)
+                flat = x.reshape(-1)
+                if flat.numel() < max_numel:
+                    flat = torch.cat([flat, flat.new_zeros(max_numel - flat.numel())], dim=0)
+                gathered = wait_tensor(all_gather_tensor(flat, 0, lay.shard_flat_group)).view(len(lay.boxes), max_numel)
+                pieces: list[Tensor | None] = [
+                    None if _box_empty(b) else gathered[s, : math.prod(_box_shape(b))].view(_box_shape(b))
+                    for s, b in enumerate(lay.boxes)
+                ]
+                fulls[leaf] = _reassemble(lay, pieces)
         return fulls  # type: ignore[return-value]
 
     def gather(self, locals: Sequence[Tensor], dtypes: Sequence[torch.dtype] | None = None) -> list[Tensor]:

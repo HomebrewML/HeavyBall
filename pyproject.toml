@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "heavyball"
 description = "CUDA compile-first PyTorch optimizers with lossless master weights, native FSDP2/HSDP/TP cross-layer sharding, TrueGrad, and SNAT"
-version = "4.0.0"
+version = "4.0.1"
 authors = [{ name = "HeavyBall Authors", email = "github.heavyball@nestler.sh" }]
 license = "BSD-2-Clause"
 license-files = ["LICENSE"]

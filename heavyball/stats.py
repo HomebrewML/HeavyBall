@@ -1359,7 +1359,7 @@ class StatsHandle:
             scaler=scaler, loss_reduction=loss_reduction, param_order=param_order, process_group=process_group
         )
         self.pending: WeakValueDictionary[int, _Backward] = WeakValueDictionary()
-        self._published: dict[int, tuple[int, int]] = {}
+        self._published: dict[int, tuple[_weakref[Tensor], int]] = {}
         self._leaf_maps: list[tuple[nn.Module, dict[str, nn.Parameter]]] = []
         self.handles: list[Any] = []
         for module in model.modules():
@@ -1425,12 +1425,8 @@ class StatsHandle:
             prev = self._published.get(lid)
             if prev is not None:
                 g = leaf.grad
-                if g is None:
+                if g is None or prev[0]() is not g or g._version != prev[1]:
                     capture.fresh_leaves.add(lid)
-                else:
-                    lg = local(g)
-                    if id(lg) != prev[0] or lg._version != prev[1]:
-                        capture.fresh_leaves.add(lid)
         with torch.no_grad():
             shared_factors: list[tuple[nn.Parameter, tuple[Any, ...]]] | None = None
             shared_ids: set[int] = set()
@@ -1517,8 +1513,7 @@ class StatsHandle:
                 lid = id(leaf)
                 g = leaf.grad
                 if g is not None:
-                    lg = local(g)
-                    self._published[lid] = (id(lg), lg._version)
+                    self._published[lid] = (_weakref(g), g._version)
                 else:
                     self._published.pop(lid, None)
 

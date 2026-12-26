@@ -1,5 +1,25 @@
 # Changelog
 
+## 4.0.1
+
+Bug-fix release hardening real-world FSDP2/HSDP/2D-TP, PyTorch Lightning, DCP checkpointing, `observe()`, `step_in_backward()`, and wrapper ergonomics discovered through end-to-end 4-GPU dogfooding.
+
+### Distributed & Sharding
+- **Native 2D FSDP2+TP (`_StridedShard`) & mixed 1D+2D meshes (`heavyball/sharding.py`, `heavyball/optimizer.py`, `heavyball/matrix.py`):** Full symbolic interval chunking and reassembly for PyTorch `parallelize_module` (`ColwiseParallel`/`RowwiseParallel`) + `fully_shard` placements (`(_StridedShard(dim=0, sf=tp), Shard(dim=0))`), multi-group `dim0_groups`, and `AllGatherExchange` / `_row_norm_init` support.
+- **Per-domain whole-leaf load balancing & canonical collective ordering:** Key `Optimizer._loads` per candidate communication domain so mixed 1D FSDP2 (`embed`/`head`) + 2D FSDP2+TP (`blocks`) models always agree on whole-leaf owners across all ranks, and order `_GroupedExchange` collectives largest-mesh-first to prevent cross-mesh stream inversions.
+- **Zero HSDP/DDP replica drift in init, modal swaps, and Hessian updates:** Scope `Optimizer._init` and `SophiaG.update_hessian()` packing under `_rounding_scope`, and make `write_modal` + `MSAMLaProp.switch` strictly deterministic RTN for `bfloat16+8`.
+- **Empty-shard `row_ball` / `row_sphere` deadlock fix:** Guard `_row_constraint` on zero local rows (`p.shape[row_dim] == 0`) instead of `p.numel() == 0` so ranks holding `(rows, 0)` trailing `Shard(1)` shards still participate in `leaf_row_norm` reductions.
+- **FSDP2 / DCP checkpointing & `Modal` eval/train hygiene:**
+  - Normalize `train_mode` in `Modal._normalize_group` and `_hessian_updates` in `SophiaG._normalize_group` so `param_groups` schemas stay invariant from `__init__` through DCP save/reshard/load.
+  - Wrap `SPlus` `param_buffer` as a `DTensor` on `eval()`, distribute plain full `param_buffer` on `SPlus.load_state_dict`, and reshard stale FSDP2 root/ZeRO-2 buffers after `Modal.eval()` / `Modal.train()`.
+  - Gather non-rank-0 owner-only whole-leaf state onto rank 0 during `StateDictOptions(full_state_dict=True)` saves and drop foreign owner state on load; fail loudly on legacy FSDP1 (`FlatParameter` / Lightning `FSDPStrategy`).
+
+### Backward Observation, Stepping, Wrappers & Constraints
+- **FSDP2 `observe()` + `model.zero_grad(set_to_none=True/False)` (`heavyball/stats.py`):** Track `StatsHandle._published` via weakref + `_version` directly on `leaf.grad` instead of transient `id(local(grad))`, preventing CPython freelist collisions and `DTensor.to_local()` version mismatches while preserving loud un-cleared `SNAT` accumulation rejection and `TrueGrad` accumulation. Invalidate stale hook-free Dynamo code caches on `observe()`, remap `fully_shard` parameters automatically, and handle empty 1-D shards under FSDP2.
+- **`step_in_backward` + PyTorch `LRScheduler` (`heavyball/optimizer.py`):** Mark `opt._opt_called = True` and advance `opt._step_count` once per backward pass (reset via autograd callback) so `LRScheduler.step()` no longer emits spurious ordering warnings or skips the first LR; enforce the `float16` `master_weights` rejection inside hooks.
+- **`SplitOpt` & `SAM` lifecycle (`heavyball/optimizer.py`):** Reject `step()` atomically when any group is in `eval()` mode (preventing partial child mutations or wasted closures), wire `SplitOpt.add_param_group` (requiring `'optimizer'`) and `SAM.add_param_group`, preserve live `param_groups` / `_SplitState` across `load_state_dict`, and keep all `param_groups` entries strictly `torch.load(weights_only=True)` / DCP primitive-safe.
+- **Composable transforms & typing (`heavyball/matrix.py`):** Allow `post=heavyball.oblique`, `post=heavyball.spel`, and `pre=mano` on mixed 0-D/1-D/2-D/3-D parameter models, accept bare callables for `pre=`/`post=`, fix `Dion`/`Dion2`/`Dion3` `adjust_lr` `Literal` type annotations (`"spectral_norm" | "rms_norm"`), and pad odd non-4-aligned PSGD matrices cleanly for Triton matmul prologues.
+
 ## 4.0.0
 
 HeavyBall 4.0.0 is a CUDA GPU-only, compile-first PyTorch optimizer library targeting `PyTorch >= 2.16.0` (`cu135`).

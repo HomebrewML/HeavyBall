@@ -17,6 +17,8 @@ from .optimizer import (
     Optimizer,
     StatKey,
     _called_by_dcp_init_optim_state,
+    _contiguous_stride,
+    _rounding_scope,
     _serialize_stat_key,
     _whole_split,
     arguments,
@@ -1111,6 +1113,10 @@ class Modal(Elementwise):
     moves them onto the iterate and `train()` back. The mode is checkpointed with the group. Its
     transforms debias with the group's step count."""
 
+    def _normalize_group(self, group: dict[str, Any]) -> None:
+        super()._normalize_group(group)
+        group.setdefault("train_mode", True)
+
     def hyper(self, group: Mapping[str, Any], dtype: torch.dtype = torch.float64) -> dict[str, float]:
         return {**super().hyper(group, dtype), "count": float(group.get("step", 0))}
 
@@ -1145,6 +1151,21 @@ class Modal(Elementwise):
                 owner_params.append(param)
             elif key in saved:
                 self.switch(param_target(param, saved), state_target(saved, key), group, mode, saved=saved)
+                if (
+                    not mode
+                    and isinstance(param, DTensor)
+                    and "param_buffer" in saved
+                    and not isinstance(saved["param_buffer"], DTensor)
+                ):
+                    buf = saved["param_buffer"]
+                    saved["param_buffer"] = DTensor.from_local(
+                        buf,
+                        param.device_mesh,
+                        param.placements,
+                        run_check=False,
+                        shape=param.shape,
+                        stride=_contiguous_stride(tuple(param.shape)),
+                    )
         if not owner_params:
             return
         ex = self._exchange(group, owner_params)
@@ -1272,7 +1293,7 @@ class MSAMLaProp(Modal):
     def switch(param, z_target, group, mode, *, saved=None):
         held = promote(param).clone()
         write_modal(param, promote(z_target))
-        store(z_target, held)
+        write_modal(z_target, held)
 
 
 class MSAM(Modal):
@@ -1416,18 +1437,28 @@ class SophiaG(Elementwise):
         defaults["hessian"] = _serialize_stat_key(hessian)
         super().__init__(params, defaults, **options)
 
+    def _normalize_group(self, group: dict[str, Any]) -> None:
+        super()._normalize_group(group)
+        group.setdefault("_hessian_updates", 0)
+
     @torch.no_grad()
     def update_hessian(self) -> None:
         """Update diagonal Hessian EMA from current `p.grad ** 2` without stepping parameters."""
         self.init_state()
-        for group in self.param_groups:
+        for g_idx, group in enumerate(self.param_groups):
             omb2 = 1.0 - beta(group, 1)
-            for p in group["params"]:
+            h_step = int(group.get("_hessian_updates", 0)) + 1
+            group["_hessian_updates"] = h_step
+            for p_pos, p in enumerate(group["params"]):
                 if p.grad is None or "hessian" not in self.state[p]:
                     continue
                 h_dst = state_target(self.state[p], "hessian")
                 g = promote(local(p.grad))
-                store(h_dst, promote(h_dst).lerp(g.square(), omb2))
+                _, _, offset, box_spec = self._shard_info(p)
+                counter = torch.tensor(h_step, dtype=torch.int64, device=p.device)
+                salt = g_idx * 1_000_003 + p_pos + 1
+                with _rounding_scope(counter, offset, p.numel(), salt, box_spec):
+                    store(h_dst, promote(h_dst).lerp(g.square(), omb2))
 
 
 # ---- ADana / Dana-MK4 / Dana-Star-MK4 (arXiv:2602.05298 / 2609.04577)

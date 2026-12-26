@@ -11,6 +11,8 @@ from torch._dynamo.utils import counters
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+from torch.distributed.tensor.placement_types import _StridedShard
 
 import heavyball
 from heavyball.optimizer import compile_step
@@ -116,31 +118,66 @@ def setting(name, mesh_shape, shapes=SHAPES, dtypes=None, use_all_gather=False):
 
 
 def hsdp_deterministic_rounding():
-    """Verify HSDP 2x2 replicas stay bit-identical under bfloat16 and bfloat16+8 with divergent per-rank RNG."""
+    """Verify HSDP 2x2 replicas stay bit-identical under bfloat16/bfloat16+8 (init, modal swaps,
+    master_weights='bfloat16+8', and SophiaG.update_hessian) with divergent per-rank RNG."""
     mesh = init_device_mesh("cuda", (2, 2), mesh_dim_names=("replicate", "shard"))
     rep_group = mesh.get_group("replicate")
-    for label, cls, storage in (
-        ("AdamW_bf16", heavyball.AdamW, "bfloat16"),
-        ("AdamW_bf16ecc", heavyball.AdamW, "bfloat16+8"),
-        ("MuonAdamW_bf16ecc", heavyball.MuonAdamW, "bfloat16+8"),
-        ("SPlus_bf16ecc", heavyball.SPlus, "bfloat16+8"),
+    for label, cls, dtype, kw, toggle_eval, do_hess in (
+        ("AdamW_bf16", heavyball.AdamW, torch.bfloat16, dict(storage_dtype="bfloat16"), False, False),
+        ("AdamW_bf16ecc", heavyball.AdamW, torch.bfloat16, dict(storage_dtype="bfloat16+8"), False, False),
+        ("MuonAdamW_bf16ecc", heavyball.MuonAdamW, torch.bfloat16, dict(storage_dtype="bfloat16+8"), False, False),
+        ("ADOPT_fp32_bf16ecc", heavyball.ADOPT, torch.float32, dict(storage_dtype="bfloat16+8"), False, False),
+        ("SFAdamW_fp32_bf16ecc", heavyball.SFAdamW, torch.float32, dict(storage_dtype="bfloat16+8"), True, False),
+        (
+            "SFAdamW_bf16_mw8",
+            heavyball.SFAdamW,
+            torch.bfloat16,
+            dict(storage_dtype="bfloat16+8", master_weights="bfloat16+8"),
+            True,
+            False,
+        ),
+        ("MSAM_fp32_bf16ecc", heavyball.MSAM, torch.float32, dict(storage_dtype="bfloat16+8"), True, False),
+        (
+            "MSAMLaProp_bf16_mw8",
+            heavyball.MSAMLaProp,
+            torch.bfloat16,
+            dict(storage_dtype="bfloat16+8", master_weights="bfloat16+8"),
+            True,
+            False,
+        ),
+        (
+            "SPlus_bf16_mw8",
+            heavyball.SPlus,
+            torch.bfloat16,
+            dict(storage_dtype="bfloat16+8", master_weights="bfloat16+8"),
+            True,
+            False,
+        ),
+        ("SophiaG_fp32_bf16ecc_hess", heavyball.SophiaG, torch.float32, dict(storage_dtype="bfloat16+8"), False, True),
     ):
         torch.manual_seed(0)
         net = torch.nn.Sequential(
-            torch.nn.Linear(16, 16, bias=True, device="cuda", dtype=torch.bfloat16),
-            torch.nn.Linear(16, 16, bias=True, device="cuda", dtype=torch.bfloat16),
+            torch.nn.Linear(16, 16, bias=True, device="cuda", dtype=dtype),
+            torch.nn.Linear(16, 16, bias=True, device="cuda", dtype=dtype),
         )
         for layer in net:
             fully_shard(layer, mesh=mesh)
-        opt = cls(net.parameters(), lr=0.05, storage_dtype=storage)
+        opt = cls(net.parameters(), lr=0.05, **kw)
         # Deliberately diverge per-rank global PyTorch RNG before stepping.
         torch.manual_seed(1000 + dist.get_rank() * 97)
         for step in range(4):
             # Identical input across replicas so gradients match; only stochastic rounding could drift replicas.
             gen = torch.Generator(device="cuda").manual_seed(50 + step)
-            x = torch.randn(4, 16, generator=gen, device="cuda", dtype=torch.bfloat16)
+            x = torch.randn(4, 16, generator=gen, device="cuda", dtype=dtype)
             net(x).float().square().sum().backward()
+            if do_hess:
+                opt.update_hessian()
             opt.step()
+            if toggle_eval and step == 1:
+                opt.eval()
+                with torch.no_grad():
+                    _ = net(x)
+                opt.train()
             opt.zero_grad()
         # Compare full gathered parameters across replicate group: must be bit-identical (0 ULP drift).
         bit_exact = True
@@ -393,6 +430,157 @@ def tp_and_2d_sharding():
             opt_r.step()
             sr_ok &= torch.equal(p_d.full_tensor(), p_r)
         check(f"{label} deterministic SR (bfloat16 & float16) bit-identical to single-GPU", sr_ok)
+
+    # 5. Real PyTorch 2D FSDP2+TP (parallelize_module + fully_shard) producing (_StridedShard(0, sf=2), Shard(0)).
+    class _TPMLP(torch.nn.Module):
+        def __init__(self, d=32, h=34):
+            super().__init__()
+            self.norm = torch.nn.RMSNorm(d)
+            self.w1 = torch.nn.Linear(d, h, bias=False)
+            self.w2 = torch.nn.Linear(h, d, bias=False)
+
+        def forward(self, x):
+            return self.w2(torch.nn.functional.gelu(self.w1(self.norm(x))))
+
+    # Verify exchanges (ShardExchange, WorldExchange, AllGatherExchange) on _StridedShard shapes.
+    strided_pl = (_StridedShard(0, split_factor=2), Shard(0))
+    torch.manual_seed(130)
+    strided_fulls = [torch.randn(s, device="cuda", dtype=torch.float64) for s in [(12, 7), (8, 5), (16, 6)]]
+    strided_dts = [distribute_tensor(t.clone(), mesh_2d, strided_pl) for t in strided_fulls]
+    strided_lays = [layout(dt) for dt in strided_dts]
+    strided_locs = [dt.to_local() for dt in strided_dts]
+    strided_dts_t = [t.dtype for t in strided_locs]
+    strided_owners = owners([t.numel() for t in strided_fulls], dist.get_world_size())
+    s_ex_ok = True
+    for ex in (
+        ShardExchange(strided_lays, strided_owners),
+        WorldExchange(strided_lays, strided_owners),
+        AllGatherExchange(strided_lays),
+    ):
+
+        def _sfn(ls, _ex=ex, _dt=strided_dts_t):
+            got = _ex.gather(ls, _dt)
+            return _ex.scatter([None if g is None else 2 * g + 1 for g in got], ls, _dt)
+
+        out = compile_step(_sfn, combo=True)(strided_locs)
+        s_ex_ok &= all(
+            torch.equal(o, (2 * f + 1)[lay.local_slice]) for o, lay, f in zip(out, strided_lays, strided_fulls)
+        )
+    check("2d_strided_shard uneven ShardExchange/WorldExchange/AllGatherExchange compiled", s_ex_ok)
+
+    # Full parallelize_module + fully_shard parity across AdamW, MuonAdamW, SOAP, PSGDKron, Oblique, row_ball.
+    for opt_label, cls, kw in (
+        ("AdamW_mw", heavyball.AdamW, dict(lr=1e-2, storage_dtype="bfloat16+8", master_weights=True)),
+        ("MuonAdamW_mw", heavyball.MuonAdamW, dict(lr=1e-2, storage_dtype="bfloat16+8", master_weights=True)),
+        (
+            "SOAP_mw",
+            heavyball.SOAP,
+            dict(lr=1e-2, precondition_frequency=2, storage_dtype="bfloat16+8", master_weights=True),
+        ),
+        (
+            "PSGDKron_mw",
+            heavyball.PSGDKron,
+            dict(lr=1e-2, max_size_triangular=64, storage_dtype="bfloat16+8", master_weights=True),
+        ),
+        ("Oblique", heavyball.Oblique, dict(lr=1e-2)),
+        ("row_ball_init", heavyball.AdamW, dict(lr=1e-2, post=(heavyball.row_ball(),))),
+    ):
+        dt = torch.bfloat16 if "_mw" in opt_label else torch.float64
+        torch.manual_seed(140)
+        m_2d = _TPMLP(32).to("cuda", dt)
+        m_ref = _TPMLP(32).to("cuda", dt)
+        m_ref.load_state_dict(m_2d.state_dict())
+        parallelize_module(m_2d, mesh_2d["tp"], {"w1": ColwiseParallel(), "w2": RowwiseParallel()})
+        fully_shard(m_2d, mesh=mesh_2d["fsdp"])
+        assert any(isinstance(pl, _StridedShard) for pl in m_2d.w1.weight.placements)
+        opt_2d = cls(m_2d.parameters(), **kw)
+        opt_r = cls(m_ref.parameters(), cross_layer_sharding=False, **kw)
+        counters.clear()
+        for step_i in range(3):
+            gen = torch.Generator("cuda").manual_seed(150 + step_i)
+            x = torch.randn(4, 8, 32, device="cuda", dtype=dt, generator=gen)
+            opt_2d.zero_grad(set_to_none=True)
+            opt_r.zero_grad(set_to_none=True)
+            m_2d(x).float().square().mean().backward()
+            # Feed the exact gathered 2D gradients to the single-GPU reference so parity tests
+            # HeavyBall's _StridedShard/2D optimizer math without bf16 split-K matmul noise.
+            for p, q in zip(m_2d.parameters(), m_ref.parameters()):
+                q.grad = p.grad.full_tensor().clone()
+            opt_2d.step()
+            opt_r.step()
+        breaks = len(counters["graph_break"])
+        tol = 1e-3 if dt is torch.bfloat16 else 1e-8
+        ok_2d = breaks == 0 and all(
+            torch.allclose(p.full_tensor().float(), q.float(), rtol=tol, atol=tol)
+            for p, q in zip(m_2d.parameters(), m_ref.parameters())
+        )
+        check(f"2d_fsdp2_tp_parallelize_module {opt_label} matches single (0 breaks)", ok_2d)
+
+    # 6. Empty trailing shard on Shard(1) with row_ball and row_sphere must NOT deadlock and match single-GPU.
+    rb_ok = True
+    for _cname, make_c in (
+        ("row_ball_fixed", lambda: heavyball.row_ball(1.0)),
+        ("row_ball_init", lambda: heavyball.row_ball()),
+        ("row_sphere_fixed", lambda: heavyball.row_sphere(1.0)),
+        ("row_sphere_init", lambda: heavyball.row_sphere()),
+    ):
+        torch.manual_seed(160)
+        w0 = torch.randn(4, 1, device="cuda", dtype=torch.float64) * 2.0
+        g0 = torch.randn(4, 1, device="cuda", dtype=torch.float64) * 3.0
+        p_d = torch.nn.Parameter(distribute_tensor(w0.clone(), mesh_1d, (Shard(1),)))
+        p_d.grad = distribute_tensor(g0.clone(), mesh_1d, (Shard(1),))
+        p_r = torch.nn.Parameter(w0.clone())
+        p_r.grad = g0.clone()
+        heavyball.SGD([p_d], lr=0.5, beta=0.0, post=make_c()).step()
+        heavyball.SGD([p_r], lr=0.5, beta=0.0, post=make_c(), cross_layer_sharding=False).step()
+        rb_ok &= torch.allclose(p_d.full_tensor(), p_r, rtol=1e-9, atol=1e-9)
+    check("Shard(1) empty trailing shard row_ball/row_sphere no deadlock & matches single", rb_ok)
+
+    # 7. Mixed 1D FSDP2 (embed/head on dp=2 sub-mesh) + 2D FSDP2+TP (blocks on 2x2 mesh): owners must agree on all 4 ranks!
+    class _Mixed2DLM(torch.nn.Module):
+        def __init__(self, d=32, vocab=65):
+            super().__init__()
+            self.embed = torch.nn.Embedding(vocab, d)
+            self.block = torch.nn.Sequential(
+                torch.nn.RMSNorm(d),
+                torch.nn.Linear(d, 2 * d, bias=False),
+                torch.nn.GELU(),
+                torch.nn.Linear(2 * d, d, bias=False),
+            )
+            self.head = torch.nn.Linear(d, vocab, bias=False)
+
+        def forward(self, idx):
+            x = self.embed(idx)
+            return self.head(x + self.block(x))
+
+    mixed_ok = True
+    for cls, kw in (
+        (heavyball.PSGDKron, dict(lr=1e-2, max_size_triangular=64, storage_dtype="bfloat16+8", master_weights=True)),
+        (
+            heavyball.SOAP,
+            dict(lr=1e-2, precondition_frequency=2, storage_dtype="bfloat16+8", master_weights=True),
+        ),
+        (heavyball.MuonAdamW, dict(lr=1e-2, storage_dtype="bfloat16+8", master_weights=True)),
+    ):
+        torch.manual_seed(170)
+        m_mix = _Mixed2DLM().to("cuda", torch.bfloat16)
+        parallelize_module(m_mix.block, mesh_2d["tp"], {"1": ColwiseParallel(), "3": RowwiseParallel()})
+        fully_shard(m_mix.block, mesh=mesh_2d["fsdp"])
+        fully_shard(m_mix, mesh=mesh_2d["fsdp"])
+        opt_mix = cls(m_mix.parameters(), **kw)
+        # Verify all 4 ranks agree on owners of 2D block weights!
+        for bp in (m_mix.block[1].weight, m_mix.block[3].weight):
+            own_t = torch.tensor([opt_mix._owners[id(bp)]], device="cuda")
+            all_own = [torch.empty_like(own_t) for _ in range(dist.get_world_size())]
+            dist.all_gather(all_own, own_t)
+            mixed_ok &= all(torch.equal(all_own[0], o) for o in all_own[1:])
+        toks = torch.randint(0, 65, (2, 8), device="cuda", generator=torch.Generator("cuda").manual_seed(180))
+        for _ in range(2):
+            opt_mix.zero_grad(set_to_none=True)
+            m_mix(toks).float().square().mean().backward()
+            opt_mix.step()
+        mixed_ok &= all(torch.isfinite(p.to_local()).all().item() for p in m_mix.parameters())
+    check("mixed 1D FSDP2 (embed/head) + 2D FSDP2+TP (blocks) PSGDKron/SOAP/MuonAdamW owner agreement & step", mixed_ok)
 
 
 def main():
