@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" role="img" aria-label="HeavyBall 4 — Compiled, memory-efficient PyTorch optimizers for CUDA">
+  <defs>
+    <linearGradient id="bg-d" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0D1F2D"/>
+    </linearGradient>
+    <radialGradient id="glow-d" cx="84%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sphere-d" cx="35%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#CCFBF1"/>
+      <stop offset="30%" stop-color="#2DD4BF"/>
+      <stop offset="72%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#0A2E36"/>
+    </radialGradient>
+    <linearGradient id="trail-d" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.1"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="1"/>
+    </linearGradient>
+    <pattern id="grid-d" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.7" opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="299" rx="16" fill="url(#bg-d)" stroke="#263244"/>
+  <rect x="1" y="1" width="958" height="298" rx="16" fill="url(#grid-d)"/>
+  <rect x="1" y="1" width="958" height="298" rx="16" fill="url(#glow-d)"/>
+
+  <!-- Right sculptural HeavyBall curvature emblem -->
+  <g transform="translate(808, 148)">
+    <!-- Outer ill-conditioned contours relaxing toward circular minimum -->
+    <ellipse cx="0" cy="0" rx="122" ry="74" transform="rotate(-24)" fill="none" stroke="#334155" stroke-width="1.2" stroke-dasharray="4 5"/>
+    <ellipse cx="0" cy="0" rx="92" ry="58" transform="rotate(-20)" fill="none" stroke="#1E4B63" stroke-width="1.3"/>
+    <ellipse cx="0" cy="0" rx="64" ry="44" transform="rotate(-14)" fill="none" stroke="#0F766E" stroke-width="1.5" opacity="0.85"/>
+    <ellipse cx="0" cy="0" rx="38" ry="30" transform="rotate(-8)" fill="none" stroke="#2DD4BF" stroke-width="1.6" opacity="0.75"/>
+    <!-- Minimum crosshair -->
+    <circle cx="0" cy="0" r="4" fill="#5EEAD4"/>
+    <circle cx="0" cy="0" r="11" fill="none" stroke="#5EEAD4" stroke-width="1.2" opacity="0.45"/>
+    <!-- Smooth damped heavy-ball spiral gliding through the sphere into the minimum -->
+    <path d="M -102 -52 C -74 44, -8 62, 48 -36 C 72 -76, 108 -34, 62 12 C 34 38, 12 20, 0 0" fill="none" stroke="url(#trail-d)" stroke-width="3" stroke-linecap="round"/>
+    <!-- HeavyBall sphere sitting on the trajectory -->
+    <circle cx="48" cy="-36" r="24" fill="#0B1120" opacity="0.55"/>
+    <circle cx="48" cy="-36" r="21" fill="url(#sphere-d)" stroke="#99F6E4" stroke-width="1"/>
+    <ellipse cx="41" cy="-44" rx="6" ry="3.5" transform="rotate(-30 41 -44)" fill="#FFFFFF" opacity="0.45"/>
+  </g>
+
+  <!-- Eyebrow pill -->
+  <rect x="44" y="34" width="280" height="26" rx="13" fill="#112A2E" stroke="#1F5E5B"/>
+  <circle cx="60" cy="47" r="4" fill="#2DD4BF"/>
+  <text x="72" y="51" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.7" fill="#5EEAD4">HEAVYBALL 4  ·  PYTORCH 2.16+  ·  CUDA</text>
+
+  <!-- Wordmark -->
+  <text x="44" y="116" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-1.4" fill="#F8FAFC">HeavyBall</text>
+
+  <!-- Value proposition -->
+  <text x="44" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="500" fill="#CBD5E1">Compiled, memory-efficient PyTorch optimizers for CUDA.</text>
+  <text x="44" y="177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" fill="#94A3B8">62 drop-in optimizers · Lossless fp32 master weights · Native FSDP2, HSDP &amp; 2D TP</text>
+
+  <!-- 3 verified metric chips -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
+    <rect x="44" y="206" width="196" height="62" rx="10" fill="#131C2E" stroke="#24344D"/>
+    <text x="58" y="232" font-size="18" font-weight="700" fill="#2DD4BF">2.0× smaller</text>
+    <text x="58" y="254" font-size="12" fill="#94A3B8">bf16 SR · 1.55× faster</text>
+
+    <rect x="252" y="206" width="208" height="62" rx="10" fill="#131C2E" stroke="#24344D"/>
+    <text x="266" y="232" font-size="18" font-weight="700" fill="#60A5FA">+2 B / param</text>
+    <text x="266" y="254" font-size="12" fill="#94A3B8">Lossless fp32 master weights</text>
+
+    <rect x="472" y="206" width="214" height="62" rx="10" fill="#131C2E" stroke="#24344D"/>
+    <text x="486" y="232" font-size="18" font-weight="700" fill="#A78BFA">2.96× faster</text>
+    <text x="486" y="254" font-size="12" fill="#94A3B8">4-GPU FSDP2 SOAP scaling</text>
+  </g>
+</svg>

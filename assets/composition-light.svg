@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 202" width="960" height="202" role="img" aria-label="HeavyBall single-graph composable transform pipeline">
+  <rect x="0.5" y="0.5" width="959" height="201" rx="14" fill="#FFFFFF" stroke="#E2E8F0"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
+    <text x="32" y="38" font-size="15.5" font-weight="700" fill="#0F172A">Single-Graph Composable Step Pipeline</text>
+    <rect x="536" y="20" width="392" height="26" rx="13" fill="#F0FDFA" stroke="#99F6E4"/>
+    <text x="732" y="37" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" font-weight="600" fill="#0F766E">torch.compile(fullgraph=True, max-autotune-no-cudagraphs)</text>
+
+    <!-- Stage 1 -->
+    <g transform="translate(32, 64)">
+      <rect x="0" y="0" width="160" height="82" rx="10" fill="#EFF6FF" stroke="#BFDBFE"/>
+      <text x="80" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#1D4ED8">1. Input &amp; Pre</text>
+      <text x="80" y="46" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.8" fill="#1E293B">grad / SNAT</text>
+      <text x="80" y="66" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" fill="#475569">pre · clip · mars</text>
+    </g>
+    <path d="M 196 105 L 210 105 M 205 100 L 211 105 L 205 110" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Stage 2 -->
+    <g transform="translate(216, 64)">
+      <rect x="0" y="0" width="160" height="82" rx="10" fill="#F0FDFA" stroke="#99F6E4"/>
+      <text x="80" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#0F766E">2. Core Body</text>
+      <text x="80" y="46" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.8" fill="#134E4A">AdamW · Muon · SOAP</text>
+      <text x="80" y="66" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" fill="#0F766E">PSGD · + TrueGrad</text>
+    </g>
+    <path d="M 380 105 L 394 105 M 389 100 L 395 105 L 389 110" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Stage 3 -->
+    <g transform="translate(400, 64)">
+      <rect x="0" y="0" width="160" height="82" rx="10" fill="#F5F3FF" stroke="#DDD6FE"/>
+      <text x="80" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#6D28D9">3. Post &amp; Filter</text>
+      <text x="80" y="46" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.8" fill="#3B0764">caution · grafted</text>
+      <text x="80" y="66" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" fill="#6D28D9">update_clip · post</text>
+    </g>
+    <path d="M 564 105 L 578 105 M 573 100 L 579 105 L 573 110" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Stage 4 -->
+    <g transform="translate(584, 64)">
+      <rect x="0" y="0" width="160" height="82" rx="10" fill="#EFF6FF" stroke="#BFDBFE"/>
+      <text x="80" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#1D4ED8">4. Commit</text>
+      <text x="80" y="46" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.8" fill="#1E3A8A">lr · cautious_wd</text>
+      <text x="80" y="66" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" fill="#2563EB">master_weights</text>
+    </g>
+    <path d="M 748 105 L 762 105 M 757 100 L 763 105 L 757 110" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Stage 5 -->
+    <g transform="translate(768, 64)">
+      <rect x="0" y="0" width="160" height="82" rx="10" fill="#FFFBEB" stroke="#FDE68A"/>
+      <text x="80" y="24" text-anchor="middle" font-size="12" font-weight="700" fill="#B45309">5. Retract</text>
+      <text x="80" y="46" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.8" fill="#78350F">frob_ball · row_ball</text>
+      <text x="80" y="66" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" fill="#B45309">spectral · oblique</text>
+    </g>
+
+    <!-- Bottom invariant rail -->
+    <rect x="32" y="160" width="896" height="28" rx="7" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="480" y="178" text-anchor="middle" font-size="11.5" fill="#475569">0-d fp64 hyperparameter cells → <tspan fill="#0F766E" font-weight="700">0 recompiles</tspan> across LR schedules  ·  Counter-hashed SR → <tspan fill="#1D4ED8" font-weight="700">0 HSDP/DDP replica drift</tspan></text>
+  </g>
+</svg>

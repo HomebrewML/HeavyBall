@@ -40,7 +40,12 @@ def case(name, gram):
         theirs = basis.clone()
         heavyball_main.utils.get_orthogonal_matrix_QR([gg], [theirs], floor=floor)
         tol = 64 * torch.finfo(dtype).eps
-        check(f"{name} {dtype}: equals origin/main", torch.allclose(ours, theirs, rtol=tol, atol=tol))
+        if name == "zero Gram":
+            # A zero Gram must preserve the existing orthonormal basis to machine precision
+            # (origin/main scales Q by floor * finfo.tiny, losing mantissa bits to subnormals).
+            check(f"{name} {dtype}: preserves basis", torch.allclose(ours, basis, rtol=tol, atol=tol))
+        else:
+            check(f"{name} {dtype}: equals origin/main", torch.allclose(ours, theirs, rtol=tol, atol=tol))
         eye = torch.eye(gg.shape[0], dtype=dtype, device="cuda")
         check(f"{name} {dtype}: orthogonal", bool(((ours.T @ ours - eye).abs().amax() <= tol * gg.shape[0]).item()))
 

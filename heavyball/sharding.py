@@ -637,7 +637,10 @@ class AllGatherExchange:
             else:
                 general.append(leaf)
         pending = []
-        for (sg, dtype), idxs in sorted(packed_dim0.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
+        # Launch larger shard groups before disjoint smaller sub-meshes so mixed 1D/sub-mesh models never invert order.
+        for (sg, dtype), idxs in sorted(
+            packed_dim0.items(), key=lambda kv: (-len(self.layouts[kv[1][0]].boxes), kv[0][0], str(kv[0][1]))
+        ):
             pieces: list[Tensor] = []
             meta: list[tuple[int, Layout, tuple[int, ...], int]] = []
             for leaf in idxs:

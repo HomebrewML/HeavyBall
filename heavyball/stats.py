@@ -30,6 +30,7 @@ from torch.nn import functional as F, grad as nn_grad
 
 from .optimizer import (
     StatKey,
+    _contiguous_stride,
     compile_step,
     local,
     observation_paused,
@@ -380,23 +381,31 @@ def _factor_sum_squares(factor: tuple[Any, ...], shape: tuple[int, ...]) -> tupl
     kind = factor[0]
     if kind == "outer":
         X, D = factor[1], factor[2]
+        if D.numel() == 0 or X.numel() == 0:
+            return torch.zeros(shape, dtype=D.dtype, device=D.device), 0
         sd = _nonzero(D.abs().amax())
         sx = _nonzero(X.abs().amax())
         # Keep (sd * sx) paired before squaring so balanced extreme scales (e.g. 1e20 * 1e-20) stay finite.
         return ((D / sd).square().T @ (X / sx).square()) * (sd * sx).square(), int(D.shape[0])
     if kind == "conv":
         X, D, spec = factor[1], factor[2], factor[3]
+        if D.numel() == 0 or X.numel() == 0:
+            return torch.zeros(shape, dtype=D.dtype, device=D.device), 0
         sd = _nonzero(D.abs().amax())
         sx = _nonzero(X.abs().amax())
         sq = _conv_weight_grad((X / sx).square(), shape, (D / sd).square(), spec) * (sd * sx).square()
         return sq, int(D.shape[0] * math.prod(D.shape[2:]))
     if kind == "gather":
         idx, D = factor[1], factor[2]
+        if D.numel() == 0 or idx.numel() == 0:
+            return torch.zeros(shape, dtype=D.dtype, device=D.device), 0
         sd = _nonzero(D.abs().amax())
         out = torch.zeros(shape, dtype=D.dtype, device=D.device).index_add_(0, idx, (D / sd).square()) * sd.square()
         return out, int(D.shape[0])
     if kind == "single":
         D = factor[1]
+        if D.numel() == 0:
+            return torch.zeros(shape, dtype=D.dtype, device=D.device), 0
         sd = _nonzero(D.abs().amax())
         return ((D / sd).square().sum(0) * sd.square()).view(shape), int(D.shape[0])
     raise ValueError(f"unknown factor kind {kind!r}")
@@ -1287,7 +1296,7 @@ class SNAT:
                     leaf.placements,
                     run_check=False,
                     shape=leaf.shape,
-                    stride=leaf.stride(),
+                    stride=_contiguous_stride(tuple(leaf.shape)),
                 )
                 if isinstance(leaf, DTensor)
                 else shard

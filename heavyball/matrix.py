@@ -10,7 +10,7 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.distributed.tensor import DTensor, Partial, Replicate, distribute_tensor
+from torch.distributed.tensor import DTensor, Partial, Replicate
 
 from .elementwise import (
     Elementwise,
@@ -175,7 +175,8 @@ def refine(gg, q, floor):
     power = gg @ q
     quotient = (q * power).sum(-2)
     noise = min(64 * q.shape[-1] * torch.finfo(gg.dtype).eps, 0.125)
-    lift = floor.clamp(min=noise) * quotient.abs().amax(dim=-1, keepdim=True).clamp_min(torch.finfo(gg.dtype).tiny)
+    max_q = quotient.abs().amax(dim=-1, keepdim=True)
+    lift = floor.clamp(min=noise) * max_q.clamp_min(torch.finfo(gg.dtype).tiny)
     work = power + lift.unsqueeze(-2) * q
     # Zero out sub-noise null-space quotients and sort stably so degenerate columns never permute across GPUs.
     sort_key = torch.where(quotient.abs() > lift, quotient, torch.zeros_like(quotient))
@@ -184,7 +185,9 @@ def refine(gg, q, floor):
     basis_q, triangular = torch.linalg.qr(work.gather(-1, index))
     signs = triangular.diagonal(dim1=-2, dim2=-1).sign()
     orth = basis_q * torch.where(signs != 0, signs, torch.ones_like(signs)).unsqueeze(-2)
-    return work.scatter(-1, index, orth).contiguous()
+    refined = work.scatter(-1, index, orth)
+    # Preserve q directly on exact zero Grams where lift * tiny would underflow to subnormals before QR.
+    return torch.where((max_q > 0).unsqueeze(-2), refined, q).contiguous()
 
 
 def factor_sizes(shape, limit):
@@ -571,7 +574,9 @@ def scion_init(param, scale, seed):
     init *= scale
     with torch.no_grad():
         if isinstance(param, DTensor):
-            param.copy_(distribute_tensor(init.to(param.dtype), param.device_mesh, param.placements))
+            local_p = local(param)
+            if local_p.numel():
+                local_p.copy_(init[layout(param).local_slice].to(dtype=param.dtype, device=param.device))
         else:
             param.copy_(init.to(dtype=param.dtype, device=param.device))
 
@@ -1689,7 +1694,7 @@ def lra_init(param, grad, group, dtype):
             "V": torch.empty(numel, rank, dtype=dtype, device=grad.device),
             "d": torch.empty(numel, dtype=dtype, device=grad.device),
         }
-    scale = (group["param_count"] * (rank + 10)) ** -0.5
+    scale = (max(group["param_count"], 1) * (rank + 10)) ** -0.5
     return {
         "U": hash_normal(torch.empty(numel, rank, dtype=dtype, device=grad.device), torch.tensor(1, device=grad.device))
         * scale,
@@ -1845,7 +1850,7 @@ class PSGDLRA(PSGDBase):
         return (
             group["rank"]
             if group.get("rank") is not None
-            else max(1, round(math.log2(sum(p.numel() for p in group["params"]))))
+            else max(1, round(math.log2(max(1, sum(p.numel() for p in group["params"])))))
         )
 
     def route(self, param, group):
@@ -2140,7 +2145,7 @@ def _row_init(param, grad, group, dtype):
     return {"row_ms": param.new_zeros((param.shape[0], 1), dtype=dtype)}
 
 
-@transform("row_ms", hyper=h_beta2, init=_row_init, step_dependent=_is_palm, whole=True)
+@transform("row_ms", hyper=h_beta2, init=_row_init, wide=("row_ms",), step_dependent=_is_palm, whole=True)
 def normuon(u, leaf, state, cells):
     """NorMuon after the momentum: the Newton-Schulz factor divided by a raw EMA of its own row mean
     square, then rescaled to the factor's norm and by sqrt(max(1, rows / cols))."""
@@ -3067,9 +3072,11 @@ class SPlus(Modal):
     def switch(param, ema_target, group, mode, *, saved=None):
         ema_rate = checked("ema_rate", group["ema_rate"], 0.0, 1.0, high_open=True)
         if not mode:
-            saved["param_buffer"] = promote(param).clone()
             step_val = float(saved["step"].item()) if "step" in saved else 0.0
-            denom = 1.0 - ema_rate**step_val if step_val > 0.0 else 1.0
+            if step_val <= 0.0:
+                return
+            saved["param_buffer"] = promote(param).clone()
+            denom = 1.0 - ema_rate**step_val
             write_modal(param, promote(ema_target) / max(denom, 1e-30))
         elif "param_buffer" in saved:
             write_modal(param, local(saved.pop("param_buffer")))
@@ -3246,6 +3253,7 @@ def dion_shrink(normuon=False):
             "adjust_lr": group["adjust_lr"],
         },
         init=_dion2_init(normuon),
+        wide=("row_ms",) if normuon else (),
         cost=lambda p, g: int(p.numel() * min(p.shape[0], math.prod(p.shape[1:])) * float(g["fraction"])),
         whole=True,
     )

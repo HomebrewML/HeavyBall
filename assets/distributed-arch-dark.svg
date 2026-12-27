@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 316" width="960" height="316" role="img" aria-label="HeavyBall native PyTorch FSDP2 cross-layer preconditioner sharding vs unsharded gathering">
+  <rect x="0.5" y="0.5" width="959" height="315" rx="14" fill="#0D1117" stroke="#30363D"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
+    <!-- Left panel: unsharded / replicated -->
+    <rect x="24" y="22" width="418" height="272" rx="12" fill="#161B22" stroke="#30363D"/>
+    <text x="42" y="50" font-family="'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="600" fill="#8B949E">cross_layer_sharding=False</text>
+    <rect x="308" y="33" width="118" height="24" rx="12" fill="#21262D" stroke="#30363D"/>
+    <text x="367" y="49" text-anchor="middle" font-size="11" font-weight="700" fill="#94A3B8">244.4 ms SOAP</text>
+
+    <!-- 4 GPU columns on left (each repeats all 4 layers) -->
+    <g transform="translate(42, 74)">
+      <g>
+        <text x="42" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8B949E">GPU 0</text>
+        <rect x="0" y="22" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="39" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L0 precond</text>
+        <rect x="0" y="54" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="71" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L1 precond</text>
+        <rect x="0" y="86" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="103" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L2 precond</text>
+        <rect x="0" y="118" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="135" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L3 precond</text>
+      </g>
+      <g transform="translate(100, 0)">
+        <text x="42" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8B949E">GPU 1</text>
+        <rect x="0" y="22" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="39" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L0 precond</text>
+        <rect x="0" y="54" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="71" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L1 precond</text>
+        <rect x="0" y="86" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="103" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L2 precond</text>
+        <rect x="0" y="118" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="135" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L3 precond</text>
+      </g>
+      <g transform="translate(200, 0)">
+        <text x="42" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8B949E">GPU 2</text>
+        <rect x="0" y="22" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="39" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L0 precond</text>
+        <rect x="0" y="54" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="71" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L1 precond</text>
+        <rect x="0" y="86" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="103" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L2 precond</text>
+        <rect x="0" y="118" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="135" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L3 precond</text>
+      </g>
+      <g transform="translate(300, 0)">
+        <text x="42" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8B949E">GPU 3</text>
+        <rect x="0" y="22" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="39" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L0 precond</text>
+        <rect x="0" y="54" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="71" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L1 precond</text>
+        <rect x="0" y="86" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="103" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L2 precond</text>
+        <rect x="0" y="118" width="84" height="26" rx="5" fill="#262C36" stroke="#484F58"/>
+        <text x="42" y="135" text-anchor="middle" font-size="11" font-weight="600" fill="#C9D1D9">L3 precond</text>
+      </g>
+    </g>
+
+    <rect x="42" y="238" width="384" height="40" rx="8" fill="#0D1117" stroke="#262C36"/>
+    <text x="234" y="262" text-anchor="middle" font-size="12" fill="#8B949E">Every GPU gathers &amp; recomputes every layer (4× work)</text>
+
+    <!-- Center arrow -->
+    <g transform="translate(450, 146)">
+      <path d="M 2 12 L 24 12 M 18 5 L 26 12 L 18 19" fill="none" stroke="#2DD4BF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+
+    <!-- Right panel: HeavyBall cross-layer sharding -->
+    <rect x="488" y="22" width="448" height="272" rx="12" fill="#101B23" stroke="#1F5E5B"/>
+    <text x="506" y="50" font-family="'SFMono-Regular', Consolas, monospace" font-size="12" font-weight="700" fill="#5EEAD4">cross_layer_sharding="shard"</text>
+    <rect x="746" y="33" width="174" height="24" rx="12" fill="#112A2E" stroke="#2DD4BF"/>
+    <text x="833" y="49" text-anchor="middle" font-size="11" font-weight="700" fill="#5EEAD4">82.7 ms · 2.96× faster</text>
+
+    <!-- 4 GPU columns on right (balanced 1 owner per layer) -->
+    <g transform="translate(506, 74)">
+      <g>
+        <text x="46" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#F0F6FC">GPU 0</text>
+        <rect x="0" y="22" width="92" height="26" rx="5" fill="#0F766E" stroke="#2DD4BF"/>
+        <text x="46" y="39" text-anchor="middle" font-size="11" font-weight="700" fill="#CCFBF1">L0 owner</text>
+        <rect x="0" y="54" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="86" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="118" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+      </g>
+      <g transform="translate(106, 0)">
+        <text x="46" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#F0F6FC">GPU 1</text>
+        <rect x="0" y="22" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="54" width="92" height="26" rx="5" fill="#1D4ED8" stroke="#60A5FA"/>
+        <text x="46" y="71" text-anchor="middle" font-size="11" font-weight="700" fill="#DBEAFE">L1 owner</text>
+        <rect x="0" y="86" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="118" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+      </g>
+      <g transform="translate(212, 0)">
+        <text x="46" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#F0F6FC">GPU 2</text>
+        <rect x="0" y="22" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="54" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="86" width="92" height="26" rx="5" fill="#6D28D9" stroke="#A78BFA"/>
+        <text x="46" y="103" text-anchor="middle" font-size="11" font-weight="700" fill="#EDE9FE">L2 owner</text>
+        <rect x="0" y="118" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+      </g>
+      <g transform="translate(318, 0)">
+        <text x="46" y="12" text-anchor="middle" font-size="11.5" font-weight="700" fill="#F0F6FC">GPU 3</text>
+        <rect x="0" y="22" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="54" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="86" width="92" height="26" rx="5" fill="none" stroke="#263244" stroke-dasharray="3 3"/>
+        <rect x="0" y="118" width="92" height="26" rx="5" fill="#B45309" stroke="#FBBF24"/>
+        <text x="46" y="135" text-anchor="middle" font-size="11" font-weight="700" fill="#FEF3C7">L3 owner</text>
+      </g>
+    </g>
+
+    <rect x="506" y="234" width="410" height="46" rx="8" fill="#0B161E" stroke="#1F5E5B"/>
+    <text x="711" y="253" text-anchor="middle" font-size="11.5" font-weight="600" fill="#E2E8F0">Elementwise state &amp; param.ecc stay sharded in place</text>
+    <text x="711" y="270" text-anchor="middle" font-size="10.8" fill="#5EEAD4">FSDP2 · HSDP · 2D TP (_StridedShard) · PP/EP · Lightning · DCP</text>
+  </g>
+</svg>

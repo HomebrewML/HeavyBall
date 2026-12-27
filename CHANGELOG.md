@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.0.2
+
+Correctness and edge-case hardening from a first-principles audit of HeavyBall 4.0.1 (all verified on 4× RTX 4090 under `max-autotune-no-cudagraphs`), plus redesigned visual documentation.
+
+### Numerical & State Correctness
+- **Zero-Gram `refine()` precision guard (`heavyball/matrix.py`):** Preserve the orthonormal basis `q` bit-exactly when a Gram slice is identically zero instead of running QR on subnormal-lifted columns, while staying bit-identical on all non-zero Grams.
+- **`SPlus` step-0 `eval()` guard (`heavyball/matrix.py`):** Return early in `SPlus.switch()` when `step <= 0` so unstepped or `init_state()` parameters are not overwritten with zeros on `eval()`.
+- **`step_in_backward()` clock isolation (`heavyball/optimizer.py`):** Clear `_synced_groups` and `_clear_fast_grads()` in `BackwardStepHandle.__init__()` so returning from asymmetric `step_in_backward()` to `opt.step()` never reuses a stale `shared_clock` for bias correction.
+- **`float16` row-mean precision in `NorMuon` & `Dion3` (`heavyball/matrix.py`):** Keep `(rows, 1)` `row_ms` squared row-mean accumulators in `float32` (`wide=("row_ms",)`) when `storage_dtype="float16"`.
+
+### Distributed, Edge Cases & Validation
+- **`Scion` 2D FSDP2+TP (`_StridedShard`) initialization (`heavyball/matrix.py`):** Slice deterministic CPU `scion_init` buffers via `layout(param).local_slice` directly into `local(param)` with empty-shard guards.
+- **Canonical `AllGatherExchange` collective order (`heavyball/sharding.py`):** Sort `packed_dim0` collectives largest-shard-group-first to avoid cross-mesh collective inversions.
+- **Empty-group, empty-batch & stride guards (`heavyball/matrix.py`, `heavyball/stats.py`, `heavyball/elementwise.py`, `heavyball/optimizer.py`):** Guard `PSGDLRA.rank_of()` / `lra_init()` for empty param groups, `_factor_sum_squares()` for 0-element microbatches/MoE slices, and `SNAT._finalize_global()` `DTensor.from_local` with explicit contiguous strides; validate 3-tuple `betas` in `Adan` (`_h_adan`) and fix `_shard_meta` typing (`tuple[str, ...]`).
+
+### Documentation
+- **Visual README & diagrams (`README.md`, `assets/`):** Redesigned README with dark/light SVG architecture diagrams (`hero`, `precision-layout`, `distributed-arch`, `composition`) and PyPI-safe absolute asset URLs.
+
 ## 4.0.1
 
 Bug-fix release hardening real-world FSDP2/HSDP/2D-TP, PyTorch Lightning, DCP checkpointing, `observe()`, `step_in_backward()`, and wrapper ergonomics discovered through end-to-end 4-GPU dogfooding.

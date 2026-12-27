@@ -1184,8 +1184,9 @@ class Optimizer(torch.optim.Optimizer):
     Subclasses set `chains` (name -> tuple of `@transform` functions) and optionally override
     `route`, `constants`, `advance`, `prepare`, or `clock`; callers may also pass `chains=` and
     `route=` directly without subclassing. Shared options: `gradient` (None, `StatKey`, or
-    `StatProducer`), `storage_dtype` (`"float32"`, `"bfloat16"`, or `"bfloat16+8"`), and
-    `cross_layer_sharding` (`True`/`"world"`, `"shard"`, or `False`)."""
+    `StatProducer`), `storage_dtype` (`"float32"`, `"bfloat16+16"`, `"bfloat16+8"`, `"bfloat16"`,
+    or `"float16"`), `master_weights` (`False`, `True`/`"bfloat16+16"`, or `"bfloat16+8"`), and
+    `cross_layer_sharding` (`"shard"`, `True`/`"world"`, or `False`)."""
 
     chains: dict[str, tuple[Callable[..., Any], ...]] = {}
     stat_options: tuple[str, ...] = ("gradient",)
@@ -1245,7 +1246,12 @@ class Optimizer(torch.optim.Optimizer):
         self._exchanges: OrderedDict[tuple[Any, ...], tuple[int, AnyExchange]] = OrderedDict()
         self._shard_meta: dict[
             int,
-            tuple[tuple[str, ...], str | None, int, tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None],
+            tuple[
+                tuple[str, ...],
+                tuple[str, ...],
+                int,
+                tuple[tuple[int, ...], tuple[tuple[int, int], ...], int] | None,
+            ],
         ] = {}
         self._unseeded: set[int] = set()
         self._synced_groups: dict[int, bool] = {}
@@ -3002,6 +3008,9 @@ class BackwardStepHandle:
                 f"step_in_backward does not support group-clock/modal optimizer {type(optimizer).__name__}"
             )
         self.optimizer = optimizer
+        # Backward hooks step parameters individually, so discard any cached shared-clock or fast-step plan.
+        optimizer._synced_groups.clear()
+        optimizer._clear_fast_grads()
         self._compiled: OrderedDict[Any, Callable[..., Any]] = OrderedDict()
         self._salts: dict[int, Tensor] = {}
         self._step_counted = False

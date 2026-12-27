@@ -1625,13 +1625,13 @@ class DanaStarMK4(ADana):
 
 
 def _h_adan(group):
-    b1, b2, b3 = group["betas"]
+    b1, b2, b3 = (beta(group, i, 3) for i in range(3))
     return {
-        "beta1": checked("betas[0]", b1, 0.0, 1.0, high_open=True),
+        "beta1": b1,
         **decay_cells("omb1", b1),
-        "beta2": checked("betas[1]", b2, 0.0, 1.0, high_open=True),
+        "beta2": b2,
         **decay_cells("omb2", b2),
-        "beta3": checked("betas[2]", b3, 0.0, 1.0, high_open=True),
+        "beta3": b3,
         **decay_cells("omb3", b3),
         "eps": eps(group),
     }

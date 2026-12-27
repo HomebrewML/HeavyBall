@@ -601,6 +601,108 @@ def test_single_wave2_regressions() -> None:
         all(torch.isfinite(p_t).all().item() for p_t in m_ti.parameters()),
     )
 
+    # 10. Wave-3 first-principles regressions:
+    # (a) SPlus.eval() at step == 0 (after init_state() or unstepped param) must preserve live weights, never zero them.
+    torch.manual_seed(47)
+    p_sp0 = nn.Parameter(torch.randn(8, 6, device=DEVICE, dtype=torch.bfloat16) * 0.5 + 1.0)
+    p_sp1 = nn.Parameter(torch.randn(6, device=DEVICE, dtype=torch.bfloat16) * 0.5 - 1.0)
+    snap_sp0, snap_sp1 = p_sp0.detach().clone(), p_sp1.detach().clone()
+    opt_sp0 = heavyball.SPlus([p_sp0, p_sp1], lr=1e-2, master_weights=True)
+    opt_sp0.init_state()
+    opt_sp0.eval()
+    sp0_eval_intact = torch.equal(p_sp0, snap_sp0) and torch.equal(p_sp1, snap_sp1)
+    opt_sp0.train()
+    sp0_train_intact = torch.equal(p_sp0, snap_sp0) and torch.equal(p_sp1, snap_sp1)
+    # Step only p_sp0; p_sp1 stays at step == 0 and must remain untouched across eval()/train().
+    p_sp0.grad = torch.randn_like(p_sp0) * 0.1
+    opt_sp0.step()
+    opt_sp0.eval()
+    sp0_mixed_ok = torch.equal(p_sp1, snap_sp1) and not torch.equal(p_sp0, snap_sp0)
+    opt_sp0.train()
+    check(
+        "SPlus.eval() preserves step==0 weights (init_state & unstepped branch)",
+        sp0_eval_intact and sp0_train_intact and sp0_mixed_ok and torch.equal(p_sp1, snap_sp1),
+    )
+
+    # (b) step_in_backward asymmetric step followed by opt.step() must not reuse stale shared_clock bias correction.
+    torch.manual_seed(48)
+    w_a0 = torch.randn(8, 8, device=DEVICE) * 0.3
+    w_b0 = torch.randn(8, 8, device=DEVICE) * 0.3
+    pa, pb = nn.Parameter(w_a0.clone()), nn.Parameter(w_b0.clone())
+    ref_a, ref_b = nn.Parameter(w_a0.clone()), nn.Parameter(w_b0.clone())
+    opt_ab = heavyball.AdamW([pa, pb], lr=5e-2, betas=(0.9, 0.99))
+    opt_ra = heavyball.AdamW([ref_a], lr=5e-2, betas=(0.9, 0.99))
+    opt_rb = heavyball.AdamW([ref_b], lr=5e-2, betas=(0.9, 0.99))
+    g1a, g1b = torch.randn_like(w_a0), torch.randn_like(w_b0)
+    pa.grad, pb.grad = g1a.clone(), g1b.clone()
+    ref_a.grad, ref_b.grad = g1a.clone(), g1b.clone()
+    opt_ab.step()
+    opt_ra.step()
+    opt_rb.step()
+    opt_ab.zero_grad(set_to_none=True)
+    # Asymmetric step_in_backward: only pa steps (step=2); pb stays at step=1.
+    with heavyball.step_in_backward(opt_ab):
+        (pa * g1a).sum().backward()
+    ref_a.grad = g1a.clone()
+    opt_ra.step()
+    # Subsequent opt.step() with both grads must use step=3 for pa and step=2 for pb (NOT shared step=3!).
+    g3a, g3b = torch.randn_like(w_a0), torch.randn_like(w_b0)
+    pa.grad, pb.grad = g3a.clone(), g3b.clone()
+    ref_a.grad, ref_b.grad = g3a.clone(), g3b.clone()
+    opt_ab.step()
+    opt_ra.step()
+    opt_rb.step()
+    clock_gap = max((pa - ref_a).abs().max().item(), (pb - ref_b).abs().max().item())
+    check(
+        "step_in_backward asymmetric step invalidates shared_clock for subsequent opt.step()",
+        clock_gap <= 1e-6,
+        f"gap={clock_gap:.2e}",
+    )
+
+    # (c) TrueGrad handles empty 0-token microbatches (e.g. inactive MoE experts) cleanly without amax crash.
+    lin_e = nn.Linear(8, 6, device=DEVICE)
+    emb_e = nn.Embedding(16, 8, device=DEVICE)
+    conv_e = nn.Conv1d(8, 4, 3, padding=1, device=DEVICE)
+    m_empty = nn.ModuleDict({"lin": lin_e, "emb": emb_e, "conv": conv_e})
+    with heavyball.observe(m_empty, truegrad=True, snat=None):
+        x0 = torch.empty(0, 8, device=DEVICE)
+        idx0 = torch.empty(0, dtype=torch.long, device=DEVICE)
+        c0 = torch.empty(0, 8, 5, device=DEVICE)
+        loss_e = lin_e(x0).sum() + emb_e(idx0).sum() + conv_e(c0).sum()
+        loss_e.backward()
+    empty_ok = all(
+        getattr(p, "sum_grad_squared", None) is not None and torch.equal(p.sum_grad_squared, torch.zeros_like(p))
+        for p in m_empty.parameters()
+    )
+    check("TrueGrad handles 0-element microbatches cleanly", empty_ok)
+
+    # (d) PSGDLRA handles empty param group, Adan validates 3-tuple betas cleanly, and NorMuon/Dion3 keep row_ms fp32.
+    p_lra = nn.Parameter(torch.randn(8, 6, device=DEVICE))
+    opt_lra = heavyball.PSGDLRA([{"params": []}, {"params": [p_lra]}], lr=1e-3)
+    opt_lra.init_state()
+    p_lra.grad = torch.randn_like(p_lra)
+    opt_lra.step()
+    adan_rejected = False
+    try:
+        heavyball.Adan([nn.Parameter(torch.randn(4, device=DEVICE))], lr=1e-3, betas=(0.9, 0.99))  # type: ignore[arg-type]
+    except ValueError as err:
+        adan_rejected = "invalid betas" in str(err)
+    wide_ok = True
+    for cls_w in (heavyball.NorMuon, heavyball.Dion3):
+        pw = nn.Parameter(torch.randn(16, 2048, device=DEVICE, dtype=torch.float16) * 0.05)
+        ow = cls_w([pw], lr=1e-2, storage_dtype="float16")
+        pw.grad = torch.randn_like(pw) * 0.05
+        ow.step()
+        wide_ok &= (
+            ow.state[pw]["row_ms"].dtype is torch.float32
+            and torch.isfinite(pw).all().item()
+            and (ow.state[pw]["row_ms"] > 0).any().item()
+        )
+    check(
+        "PSGDLRA empty group, Adan betas validation, and NorMuon/Dion3 fp32 row_ms under float16",
+        bool(torch.isfinite(p_lra).all().item()) and adan_rejected and wide_ok,
+    )
+
 
 def test_dist_realworld() -> None:
     from torch.distributed.checkpoint.state_dict import (
@@ -1182,6 +1284,88 @@ def test_dist_realworld() -> None:
         f"finite={mz_ok} unzeroed_raised={snat_unzeroed_raised}",
     )
     dist.barrier()
+
+    # 12. Wave-3 distributed regressions: Scion on 2D FSDP2+TP (_StridedShard) + uneven shard,
+    # AllGatherExchange (cross_layer_sharding=False) on mixed 1D+2D mesh, and SPlus init_state()->eval() parity.
+    if world == 4:
+        from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+
+        mesh_2d = init_device_mesh("cuda", (2, 2), mesh_dim_names=("dp", "tp"))
+
+        class _Mix2D(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = nn.Embedding(16, 8)
+                self.fc1 = nn.Linear(8, 16, bias=False)
+                self.fc2 = nn.Linear(16, 8, bias=False)
+                self.odd = nn.Parameter(torch.randn(3, 8))
+
+            def forward(self, idx: torch.Tensor) -> torch.Tensor:
+                x = self.emb(idx)
+                return self.fc2(F.gelu(self.fc1(x))) + self.odd.sum() * 0.0
+
+        torch.manual_seed(53)
+        m_sc = _Mix2D().to(DEVICE)
+        parallelize_module(m_sc, mesh_2d["tp"], {"fc1": ColwiseParallel(), "fc2": RowwiseParallel()})
+        fully_shard(m_sc.fc1, mesh=mesh_2d["dp"])
+        fully_shard(m_sc.fc2, mesh=mesh_2d["dp"])
+        fully_shard(m_sc, mesh=mesh_2d["dp"])
+        opt_sc = heavyball.Scion(m_sc.parameters(), lr=1e-2, scale=0.5)
+        toks_2d = torch.randint(0, 16, (2, 4), device=DEVICE)
+        for _ in range(2):
+            opt_sc.zero_grad(set_to_none=True)
+            m_sc(toks_2d).square().mean().backward()
+            opt_sc.step()
+        sc_ok = torch.tensor(
+            [int(all(torch.isfinite(p.to_local()).all().item() for p in m_sc.parameters()))], device=DEVICE
+        )
+        dist.all_reduce(sc_ok, op=dist.ReduceOp.MIN)
+        check("Scion on 2D FSDP2+TP (_StridedShard) + uneven/empty shard", bool(sc_ok.item()))
+
+        # Mixed 1D world-4 + 1D sub-mesh (dp=2) under cross_layer_sharding=False (AllGatherExchange ordering).
+        class _MixedMeshNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.sub = nn.Linear(8, 8, bias=False)
+                self.full = nn.Linear(8, 8, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.full(F.gelu(self.sub(x)))
+
+        torch.manual_seed(55)
+        m_ag = _MixedMeshNet().to(DEVICE)
+        fully_shard(m_ag.sub, mesh=mesh_2d["dp"])
+        fully_shard(m_ag.full, mesh=mesh)
+        opt_ag = heavyball.SOAP(
+            m_ag.parameters(), lr=1e-2, max_precond_dim=16, precondition_frequency=2, cross_layer_sharding=False
+        )
+        x_ag = torch.randn(4, 8, device=DEVICE)
+        for _ in range(2):
+            opt_ag.zero_grad(set_to_none=True)
+            m_ag(x_ag).square().mean().backward()
+            opt_ag.step()
+        ag_ok = torch.tensor(
+            [int(all(torch.isfinite(p.to_local()).all().item() for p in m_ag.parameters()))], device=DEVICE
+        )
+        dist.all_reduce(ag_ok, op=dist.ReduceOp.MIN)
+        check("AllGatherExchange (cross_layer_sharding=False) on mixed world-4 + sub-mesh", bool(ag_ok.item()))
+
+        # Distributed SPlus init_state() -> eval() -> train() must preserve weights bit-exact.
+        torch.manual_seed(57)
+        m_sp0 = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 8)).to(DEVICE, torch.bfloat16)
+        fully_shard(m_sp0[0], mesh=mesh)
+        fully_shard(m_sp0, mesh=mesh)
+        snaps_d = [p.to_local().detach().clone() for p in m_sp0.parameters()]
+        o_sp0 = heavyball.SPlus(m_sp0.parameters(), lr=1e-2, master_weights=True)
+        o_sp0.init_state()
+        o_sp0.eval()
+        eq_eval = all(torch.equal(p.to_local(), s) for p, s in zip(m_sp0.parameters(), snaps_d))
+        o_sp0.train()
+        eq_train = all(torch.equal(p.to_local(), s) for p, s in zip(m_sp0.parameters(), snaps_d))
+        sp0_d_ok = torch.tensor([int(eq_eval and eq_train)], device=DEVICE)
+        dist.all_reduce(sp0_d_ok, op=dist.ReduceOp.MIN)
+        check("FSDP2 SPlus init_state()->eval()->train() preserves step==0 weights", bool(sp0_d_ok.item()))
+        dist.barrier()
 
 
 def main() -> None:

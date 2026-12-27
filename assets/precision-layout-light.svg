@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 376" width="960" height="376" role="img" aria-label="HeavyBall memory footprint per parameter and bit-exact bf16+16 master weight anatomy">
+  <rect x="0.5" y="0.5" width="959" height="375" rx="14" fill="#FFFFFF" stroke="#E2E8F0"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
+    <text x="32" y="36" font-size="16" font-weight="700" fill="#0F172A">Persistent Memory per Parameter (AdamW · bfloat16 Training)</text>
+    <text x="32" y="56" font-size="12.5" fill="#64748B">Live weights + master accumulation + optimizer state (bytes / parameter, lower is smaller)</text>
+
+    <!-- Row 1: Standard bf16 + fp32 master + fp32 AdamW = 14 B -->
+    <text x="32" y="96" font-size="13" font-weight="600" fill="#334155">Standard bf16 + fp32 master</text>
+    <text x="32" y="112" font-size="11" fill="#64748B">Duplicated fp32 copy + fp32 state</text>
+    <g transform="translate(276, 80)">
+      <rect x="0" y="0" width="74" height="34" rx="5" fill="#E2E8F0" stroke="#CBD5E1"/>
+      <text x="37" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">2B bf16</text>
+      <rect x="78" y="0" width="150" height="34" rx="5" fill="#DBEAFE" stroke="#93C5FD"/>
+      <text x="153" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1E40AF">4B fp32 master</text>
+      <rect x="232" y="0" width="150" height="34" rx="5" fill="#F1F5F9" stroke="#CBD5E1"/>
+      <text x="307" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#475569">4B m (fp32)</text>
+      <rect x="386" y="0" width="150" height="34" rx="5" fill="#F1F5F9" stroke="#CBD5E1"/>
+      <text x="461" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#475569">4B v (fp32)</text>
+      <text x="550" y="22" font-size="13.5" font-weight="700" fill="#64748B">14 B</text>
+    </g>
+
+    <!-- Row 2: HeavyBall bf16+8 state + master_weights=True = 10 B -->
+    <text x="32" y="146" font-size="13" font-weight="600" fill="#0F172A">bf16+8 + master_weights=True</text>
+    <text x="32" y="162" font-size="11" fill="#0F766E">Bit-exact fp32 weights · 15-bit SR state</text>
+    <g transform="translate(276, 130)">
+      <rect x="0" y="0" width="74" height="34" rx="5" fill="#E2E8F0" stroke="#CBD5E1"/>
+      <text x="37" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">2B bf16</text>
+      <rect x="78" y="0" width="74" height="34" rx="5" fill="#2563EB" stroke="#1D4ED8"/>
+      <text x="115" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#FFFFFF">+2B ecc</text>
+      <rect x="156" y="0" width="112" height="34" rx="5" fill="#0D9488" stroke="#0F766E"/>
+      <text x="212" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#FFFFFF">3B m (SR)</text>
+      <rect x="272" y="0" width="112" height="34" rx="5" fill="#0D9488" stroke="#0F766E"/>
+      <text x="328" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#FFFFFF">3B v (SR)</text>
+      <rect x="398" y="4" width="196" height="26" rx="13" fill="#F0FDFA" stroke="#99F6E4"/>
+      <text x="496" y="21" text-anchor="middle" font-size="12" font-weight="700" fill="#0F766E">10 B · −29% · exact fp32</text>
+    </g>
+
+    <!-- Row 3: HeavyBall bf16 SR + master_weights="bfloat16+8" = 7 B -->
+    <text x="32" y="196" font-size="13" font-weight="600" fill="#0F172A">bf16 + master="bfloat16+8"</text>
+    <text x="32" y="212" font-size="11" fill="#6D28D9">15-bit master accum · 16-bit SR state</text>
+    <g transform="translate(276, 180)">
+      <rect x="0" y="0" width="74" height="34" rx="5" fill="#E2E8F0" stroke="#CBD5E1"/>
+      <text x="37" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">2B bf16</text>
+      <rect x="78" y="0" width="36" height="34" rx="5" fill="#7C3AED" stroke="#6D28D9"/>
+      <text x="96" y="21" text-anchor="middle" font-size="11" font-weight="600" fill="#FFFFFF">1B</text>
+      <rect x="118" y="0" width="74" height="34" rx="5" fill="#14B8A6" stroke="#0D9488"/>
+      <text x="155" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#FFFFFF">2B m</text>
+      <rect x="196" y="0" width="74" height="34" rx="5" fill="#14B8A6" stroke="#0D9488"/>
+      <text x="233" y="21" text-anchor="middle" font-size="11.5" font-weight="600" fill="#FFFFFF">2B v</text>
+      <rect x="284" y="4" width="156" height="26" rx="13" fill="#F5F3FF" stroke="#DDD6FE"/>
+      <text x="362" y="21" text-anchor="middle" font-size="12" font-weight="700" fill="#6D28D9">7 B · −50% memory</text>
+    </g>
+
+    <!-- Divider -->
+    <line x1="32" y1="236" x2="928" y2="236" stroke="#E2E8F0" stroke-width="1"/>
+
+    <!-- Bit-Exact Split Anatomy Panel -->
+    <text x="32" y="262" font-size="13" font-weight="700" fill="#0F172A">How master_weights=True gives lossless fp32 accumulation in +2 B/param</text>
+    <text x="32" y="280" font-size="12" fill="#64748B">IEEE-754 float32 splits cleanly into the live bfloat16 weight plus a 16-bit residual in state[p]["param.ecc"]:</text>
+
+    <!-- Left 16 bits: live bf16 -->
+    <g transform="translate(32, 294)">
+      <rect x="0" y="0" width="424" height="58" rx="8" fill="#F0FDFA" stroke="#99F6E4"/>
+      <rect x="10" y="10" width="48" height="22" rx="4" fill="#0F766E"/>
+      <text x="34" y="25" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600" fill="#FFFFFF">1b s</text>
+      <rect x="64" y="10" width="166" height="22" rx="4" fill="#0F766E"/>
+      <text x="147" y="25" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600" fill="#FFFFFF">8b exponent</text>
+      <rect x="236" y="10" width="178" height="22" rx="4" fill="#0D9488"/>
+      <text x="325" y="25" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="700" fill="#FFFFFF">7b high mantissa</text>
+      <text x="212" y="48" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0F766E">Live param (bfloat16 · 2 B) — used directly in forward &amp; backward</text>
+    </g>
+
+    <!-- Plus symbol -->
+    <circle cx="480" cy="323" r="14" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="480" y="328" text-anchor="middle" font-size="16" font-weight="700" fill="#0F172A">+</text>
+
+    <!-- Right 16 bits: param.ecc -->
+    <g transform="translate(504, 294)">
+      <rect x="0" y="0" width="424" height="58" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+      <rect x="10" y="10" width="404" height="22" rx="4" fill="#2563EB"/>
+      <text x="212" y="25" text-anchor="middle" font-family="'SFMono-Regular', Consolas, monospace" font-size="11" font-weight="600" fill="#FFFFFF">16b low mantissa residual (round-to-nearest split)</text>
+      <text x="212" y="48" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1D4ED8">state[p]["param.ecc"] (+2 B) — bit-exact fp32 round-trip, DCP-sharded</text>
+    </g>
+  </g>
+</svg>
