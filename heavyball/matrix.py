@@ -4,25 +4,23 @@ dimensions take the elementwise chain of the same optimizer."""
 
 import itertools
 import math
+import weakref
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 import torch
-import torch.distributed as dist
 from torch import Tensor
-from torch.distributed.tensor import DTensor, Partial, Replicate
+from torch.distributed.tensor import DTensor, Replicate
 
 from .elementwise import (
     Elementwise,
     Modal,
-    _adamc_scale_wd,
-    _is_palm,
     adam,
     ademamix,
     amp_clip,
     eps,
     exp_avg,
-    h_adam,
+    h_adam_raw,
     h_beta1,
     h_beta2,
     hyperball,
@@ -37,8 +35,9 @@ from .elementwise import (
 )
 from .optimizer import (
     _EMPTY_STATS,
-    _called_by_dcp_init_optim_state,
-    _contiguous_stride,
+    Leaf,
+    StateSlot,
+    _dcp_or_eval_guard,
     arguments,
     batch_view,
     checked,
@@ -48,8 +47,6 @@ from .optimizer import (
     decay_cells,
     decay_scale,
     hash_normal,
-    is_step_dependent,
-    keys_of,
     leaf_col_norm,
     leaf_max,
     leaf_max_dim0,
@@ -60,16 +57,16 @@ from .optimizer import (
     promote,
     raw,
     reads_of,
+    reads_param_of,
+    resolve_slots,
     safe_scale,
     scalar,
     store,
     transform,
-    transport_of,
     wide,
-    wide_of,
     write_modal,
 )
-from .sharding import is_shard, layout, reduce_shards, world
+from .sharding import is_shard, layout, reduce_shards
 
 # Five-iteration polynomial coefficients for Newton-Schulz (Muon) and Polar Express (Dion2/3).
 NEWTON_SCHULZ = (
@@ -149,21 +146,97 @@ def polar_express(g: Tensor, eps: float = 1e-6, dtype: torch.dtype | None = None
     return _odd_poly_ortho(g, POLAR_EXPRESS, eps, scale_mult=1.02, add_eps=True, dtype=dtype)
 
 
+_LR_SCALE_MODES = (None, "muon_aspect", "spectral_norm", "rms_norm", "inv_sqrt_in")
+
+
+def _check_lr_scale(mode, allowed=_LR_SCALE_MODES):
+    if mode not in allowed:
+        raise ValueError(f"invalid adjust_lr={mode!r}; expected one of {allowed}")
+    return mode
+
+
+def _lr_scale(rows, cols, mode):
+    _check_lr_scale(mode)
+    if mode is None:
+        return 1.0
+    if mode == "muon_aspect":
+        return max(1.0, rows / max(cols, 1)) ** 0.5
+    if mode == "spectral_norm":
+        return math.sqrt(rows / max(cols, 1))
+    if mode == "rms_norm":
+        return 0.2 * math.sqrt(max(rows, cols))
+    return max(cols, 1) ** -0.5
+
+
+def _group_init(fn):
+    """Cache a multi-slot initializer across consecutive `StateSlot.init` calls in `_init`."""
+    slot_cache: list[Any] = [None]
+
+    def getter(key):
+        def init(param, grad, group, dtype):
+            entry = slot_cache[0]
+            if (
+                entry is not None
+                and entry[0]() is param
+                and entry[1]() is grad
+                and entry[2] == id(group)
+                and entry[3] is dtype
+                and key in entry[4]
+            ):
+                val = entry[4].pop(key)
+                if not entry[4]:
+                    slot_cache[0] = None
+                return val
+            made = dict(fn(param, grad, group, dtype))
+            val = made.pop(key, None)
+            slot_cache[0] = (weakref.ref(param), weakref.ref(grad), id(group), dtype, made) if made else None
+            return val
+
+        return init
+
+    return getter
+
+
+def _gram_eigh(gg, *, eps_lift=1e-30, flip=True, return_values=False):
+    """Eigendecompose scaled `gg` safely for tiny, huge, bf16, and meta Grams."""
+    gg = promote(gg)
+    if gg.is_meta:
+        vecs = torch.empty_like(gg, dtype=gg.dtype)
+        if return_values:
+            return (
+                vecs,
+                torch.empty(gg.shape[:-1], dtype=gg.dtype, device=gg.device),
+                torch.ones((*gg.shape[:-2], 1, 1), dtype=gg.dtype, device=gg.device),
+            )
+        return vecs
+    if isinstance(eps_lift, Tensor):
+        eps_t = eps_lift.to(gg.dtype)
+        s_safe = safe_scale(torch.maximum(gg.abs().amax(dim=(-2, -1), keepdim=True), eps_t))
+        work = gg / s_safe + (eps_t / s_safe) * torch.eye(gg.shape[-1], dtype=gg.dtype, device=gg.device)
+    else:
+        s_safe = safe_scale(gg.abs().amax(dim=(-2, -1), keepdim=True))
+        work = gg / s_safe
+        if eps_lift:
+            work = work + eps_lift * torch.eye(gg.shape[-1], dtype=gg.dtype, device=gg.device)
+    eig = torch.linalg.eigh(work)
+    vecs = (eig.eigenvectors.flip(-1) if flip else eig.eigenvectors).contiguous()
+    if return_values:
+        return vecs, (eig.eigenvalues.flip(-1) if flip else eig.eigenvalues), s_safe
+    return vecs
+
+
 @transform(whole=True)
 def orthogonalize(u, leaf, state, cells):
     """Orthogonalized matrix direction with `sqrt(max(1, rows / cols))` scaling."""
     flat = u.flatten(2 if leaf.batched else 1)
-    return (newton_schulz(flat, dtype=_ns_dtype(leaf, u)) * max(1.0, flat.shape[-2] / flat.shape[-1]) ** 0.5).view_as(u)
+    return (
+        newton_schulz(flat, dtype=_ns_dtype(leaf, u)) * _lr_scale(flat.shape[-2], flat.shape[-1], "muon_aspect")
+    ).view_as(u)
 
 
 def basis(gg):
     """Eigenvectors of scaled `gg + 1e-30 I`, descending, safe for tiny, huge, and meta Grams."""
-    if gg.is_meta:
-        return torch.empty_like(gg, dtype=promote(gg).dtype)
-    gg = promote(gg)  # CUDA has no eigh for bf16
-    s_safe = safe_scale(gg.abs().amax(dim=(-2, -1), keepdim=True))
-    eye = torch.eye(gg.shape[-1], dtype=gg.dtype, device=gg.device)
-    return torch.linalg.eigh(gg / s_safe + 1e-30 * eye).eigenvectors.flip(-1).contiguous()
+    return _gram_eigh(gg, eps_lift=1e-30, flip=True)
 
 
 def refine(gg, q, floor):
@@ -235,8 +308,8 @@ def eigenvalues(q, gg):
     return (q * (gg @ q)).sum(-2)
 
 
-def _kl_weights(eig, n, eps_val, heavy):
-    if heavy:
+def _kl_weights(eig, n, eps_val, kl_pinv):
+    if kl_pinv:
         safe_eig = torch.where(eig > eps_val, eig, torch.ones_like(eig))
         inv = torch.where(eig > eps_val, safe_eig.reciprocal(), torch.zeros_like(eig))
     else:
@@ -263,7 +336,7 @@ def _project_with_half(g, state):
     return promote(ql).mT @ gqr, None, gqr
 
 
-def outer_products(g, state, cells, kl, heavy, eigs=None, qltg=None, gqr=None):
+def outer_products(g, state, cells, kl, kl_pinv, eigs=None, qltg=None, gqr=None):
     """The gradient's outer products per side (only for sides present in `state`); with `kl`,
     KL-Shampoo's corrected products reusing pre-computed projections and tracked eigenvalues."""
     ql, qr = state.get("qleft"), state.get("qright")
@@ -280,7 +353,7 @@ def outer_products(g, state, cells, kl, heavy, eigs=None, qltg=None, gqr=None):
     else:
         if eig_r is None:
             eig_r = promote(state["eigr"]) if "eigr" in state else eigenvalues(promote(qr), promote(state["right"]))
-        w_r = _kl_weights(eig_r, g.shape[-1], eps_val, heavy)
+        w_r = _kl_weights(eig_r, g.shape[-1], eps_val, kl_pinv)
         if gqr is None:
             gqr = g @ promote(qr)
         left = (gqr * w_r.unsqueeze(-2)) @ gqr.mT
@@ -291,7 +364,7 @@ def outer_products(g, state, cells, kl, heavy, eigs=None, qltg=None, gqr=None):
     else:
         if eig_l is None:
             eig_l = promote(state["eigl"]) if "eigl" in state else eigenvalues(promote(ql), promote(state["left"]))
-        w_l = _kl_weights(eig_l, g.shape[-2], eps_val, heavy)
+        w_l = _kl_weights(eig_l, g.shape[-2], eps_val, kl_pinv)
         if qltg is None:
             qltg = promote(ql).mT @ g
         right = qltg.mT @ (w_l.unsqueeze(-1) * qltg)
@@ -307,10 +380,12 @@ def project(x, state, back=False):
     return x if qr is None else x @ promote(qr)
 
 
-def accumulate(g, leaf, state, cells, kl, heavy, eigs=None, *, projected=None, qltg=None, gqr=None, update_eigs=False):
+def accumulate(
+    g, leaf, state, cells, kl, kl_pinv, eigs=None, *, projected=None, qltg=None, gqr=None, update_eigs=False
+):
     deb = debias_cell(leaf.clock, "ombs", cells, g.dtype)
     ws = batch_view(deb, g)
-    left, right, w_l, w_r, qltg, gqr = outer_products(g, state, cells, kl, heavy, eigs=eigs, qltg=qltg, gqr=gqr)
+    left, right, w_l, w_r, qltg, gqr = outer_products(g, state, cells, kl, kl_pinv, eigs=eigs, qltg=qltg, gqr=gqr)
     if left is not None:
         store(state["left"], promote(state["left"]).lerp(left, ws))
     if right is not None:
@@ -337,7 +412,7 @@ def accumulate(g, leaf, state, cells, kl, heavy, eigs=None, *, projected=None, q
                 store(state["eigr"], er.lerp(dr, batch_view(deb, er)))
 
 
-def _transport_axis(state, axis, turn, items, heavy, batch=0):
+def _transport_axis(state, axis, turn, items, transport_rms, batch=0):
     """Transport inner state tensors along `axis` by orthonormal `turn = old^T @ new`."""
     for key, kind in items:
         if key not in state:
@@ -345,7 +420,7 @@ def _transport_axis(state, axis, turn, items, heavy, batch=0):
         if kind == "linear":
             m = promote(state[key])
             store(state[key], along(m, axis, turn, transpose=True, batch=batch))
-        elif heavy and kind == "rms":
+        elif transport_rms and kind == "rms":
             r = promote(state[key])
             leaf_dims = tuple(range(batch, r.ndim))
             s = r.abs().amax(dim=leaf_dims, keepdim=True)
@@ -354,7 +429,7 @@ def _transport_axis(state, axis, turn, items, heavy, batch=0):
             store(state[key], v.sqrt() * s)
 
 
-def rotate(state, heavy, floor, transport=()):
+def rotate(state, transport_rms, floor, transport=()):
     """On a tick: refine both eigenbases, refresh tracked KL eigenvalues in the new bases, and
     transport inner state declared in `transport`."""
     items = tuple(transport.items()) if isinstance(transport, dict) else tuple(transport)
@@ -363,7 +438,7 @@ def rotate(state, heavy, floor, transport=()):
             continue
         old, side_m = promote(state[name]), promote(state[side])
         new = refine(side_m, old, floor.to(old.dtype))
-        _transport_axis(state, axis, old.mT @ new, items, heavy, batch=old.ndim - 2)
+        _transport_axis(state, axis, old.mT @ new, items, transport_rms, batch=old.ndim - 2)
         store(state[name], new)
         if eig_key in state:
             store(state[eig_key], eigenvalues(new, side_m))
@@ -372,74 +447,108 @@ def rotate(state, heavy, floor, transport=()):
 def _framed(
     inner,
     *,
-    frame_keys,
-    frame_wide,
+    frame_slots,
     frame_hyper,
     frame_constants,
     frame_init,
     step_fn,
+    frame_key_names=None,
     cost=None,
-    transport_const=None,
 ):
     """Shared combinator wrapping an interchangeable inner optimizer inside a moving coordinate frame
     (`soap`, `lather`, and `suds`)."""
+    if getattr(inner, "seeds", False):
+        raise ValueError(f"{inner.__name__} sets seeds=True and cannot be used inside a framed transform")
+    static_frame_set = None if callable(frame_slots) else frozenset(s.name for s in frame_slots)
+    static_inner_transport = (
+        None
+        if callable(inner.state_slots)
+        else tuple((s.name, s.transport) for s in inner.state_slots if s.transport is not None)
+    )
+    transport_map: dict[str, str] = {}
 
-    def _keys(group, param=None):
-        extra = frame_keys(group, param) if callable(frame_keys) else frame_keys
-        return tuple(extra) + tuple(keys_of(inner, _inner_group(group), param))
-
-    def _wide(group, param=None):
-        extra = frame_wide(group, param) if callable(frame_wide) else frame_wide
-        return tuple(extra) + tuple(wide_of(inner, _inner_group(group), param))
-
-    def _hyper(group):
-        return {**inner.hyper(_inner_group(group)), **frame_hyper(group)}
-
-    def _constants(group):
+    def _check_inner(group):
         ig = _inner_group(group)
-        out = {**constants_of(inner, ig), **frame_constants(group)}
-        if transport_const is not None:
-            out[transport_const] = tuple(sorted(transport_of(inner, ig).items()))
-        return out
+        if reads_param_of(inner, ig):
+            raise ValueError(
+                f"{inner.__name__} requires parameter access (reads_param=True) and cannot be used inside a framed transform"
+            )
+        return ig
 
     def _init(param, grad, group, dtype):
-        ig = _inner_group(group)
+        ig = _check_inner(group)
         ref, made = frame_init(param, grad, group, dtype)
-        made.update({key: torch.zeros_like(ref) for key in keys_of(inner, ig, ref)})
-        made.update(
-            inner.init(ref, ref if ref.shape != param.shape else grad.to(dtype), ig, dtype) if inner.init else {}
-        )
+        ig_grad = ref if ref.shape != param.shape else grad.to(dtype)
+        for slot in resolve_slots(inner, ig, ref):
+            made[slot.name] = (
+                slot.init(ref, ig_grad, ig, dtype) if slot.init is not None else torch.zeros_like(ref, dtype=dtype)
+            )
         return made
 
+    getter = _group_init(_init)
+
+    def _slots(group, param=None):
+        ig = _inner_group(group)
+        extra = frame_slots(group, param) if callable(frame_slots) else frame_slots
+        inner_slots = resolve_slots(inner, ig, param)
+        for s in inner_slots:
+            if s.transport is not None:
+                transport_map[s.name] = s.transport
+        return tuple(
+            StateSlot(s.name, init=getter(s.name), wide=s.wide, transport=s.transport) for s in (*extra, *inner_slots)
+        )
+
+    def _hyper(group):
+        ig = _check_inner(group)
+        return {**inner.hyper(ig), **frame_hyper(group)}
+
+    def _constants(group):
+        ig = _check_inner(group)
+        return {**constants_of(inner, ig), **frame_constants(group)}
+
     @transform(
-        _keys,
+        _slots,
         hyper=_hyper,
         constants=_constants,
-        init=_init,
-        wide=_wide,
+        reads=lambda group: reads_of(inner, _inner_group(group)),
         cost=cost,
         whole=True,
         seeds=True,
-        step_dependent=lambda g: is_step_dependent(inner, _inner_group(g)),
+        tags=tuple(getattr(inner, "tags", ())),
     )
     def transformed(u, leaf, state, cells):
-        return step_fn(u, leaf, state, cells, inner)
+        if static_frame_set is not None:
+            fset = static_frame_set
+        else:
+            assert frame_key_names is not None
+            fset = frame_key_names(max(u.ndim - (1 if leaf.batched else 0), 1))
+        inner_state = {k: v for k, v in state.items() if k not in fset}
+        if static_inner_transport is not None:
+            transport = tuple((k, kind) for k, kind in static_inner_transport if k in inner_state)
+        else:
+            tmap = transport_map
+            if not tmap and inner_state:
+                tmap = {s.name: s.transport for s in resolve_slots(inner, {}) if s.transport is not None}
+            transport = tuple((k, tmap[k]) for k in inner_state if k in tmap)
+        return step_fn(u, leaf, state, cells, inner, inner_state, transport)
 
     return transformed
 
 
-def soap(inner, kl=False, heavy=False):
-    """SOAP and its KL and Heavy variants around an inner elementwise transform: the first gradient
-    seeds the factors and writes nothing; then `inner` runs in the eigenbasis with its step counted
-    from the first update, the factors take the debiased EMA of the gradient's outer products, and on
-    a tick one QR power iteration refines the bases and transports state declared by `inner.transport`."""
+def soap(inner, kl=False, transport_rms=False, kl_pinv=False):
+    """SOAP around an inner elementwise transform: the first gradient seeds the factors and writes
+    nothing; then `inner` runs in the eigenbasis with its step counted from the first update, the
+    factors take the debiased EMA of the gradient's outer products (KL-Shampoo when `kl=True`, with
+    pseudo-inverse zeroing when `kl_pinv=True`), and on a tick one QR power iteration refines the
+    bases and transports state declared by `StateSlot.transport` (including RMS via squared overlaps
+    when `transport_rms=True`)."""
+    if kl_pinv and not kl:
+        raise ValueError("kl_pinv=True requires kl=True")
     frame_keys = ("left", "right", "qleft", "qright", "eigl", "eigr") if kl else ("left", "right", "qleft", "qright")
-    frame_set = frozenset(frame_keys)
 
-    def step_fn(u, leaf, state, cells, inner_fn):
+    def step_fn(u, leaf, state, cells, inner_fn, inner_state, transport):
         g = u.flatten(2 if leaf.batched else 1)
         projected, qltg, gqr = _project_with_half(g, state)
-        inner_state = {key: state[key] for key in state if key not in frame_set}
         update = inner_fn(
             projected,
             leaf._replace(grad=projected, clock=leaf.clock - 1, stats=_EMPTY_STATS),
@@ -453,20 +562,19 @@ def soap(inner, kl=False, heavy=False):
             state,
             cells,
             kl,
-            heavy,
+            kl_pinv,
             projected=projected,
             qltg=qltg,
             gqr=gqr,
             update_eigs=not cells["tick"],
         )
         if cells["tick"]:
-            rotate(state, heavy, scalar(cells, "eps", g.dtype), cells["_soap_transport"])
+            rotate(state, transport_rms, scalar(cells, "eps", g.dtype), transport)
         return update.view_as(u)
 
     return _framed(
         inner,
-        frame_keys=frame_keys,
-        frame_wide=frame_keys,
+        frame_slots=tuple(StateSlot(k, wide=True) for k in frame_keys),
         frame_hyper=h_soap,
         frame_constants=lambda g: {
             "tick": g["step"] % count("precondition_frequency", g["precondition_frequency"]) == 0
@@ -474,11 +582,10 @@ def soap(inner, kl=False, heavy=False):
         frame_init=lambda p, g, grp, dt: seed_factors(p, g, grp, dt, kl=kl),
         step_fn=step_fn,
         cost=_soap_cost,
-        transport_const="_soap_transport",
     )
 
 
-def kl_shampoo(heavy=False):
+def kl_shampoo(kl_pinv=False):
     """KL-Shampoo (arXiv:2509.03378): a raw first moment preconditioned by the KL-Shampoo Kronecker
     factors, whose eigenbases are refined on a tick and whose scales are balanced."""
 
@@ -487,20 +594,18 @@ def kl_shampoo(heavy=False):
         made["exp_avg"] = torch.zeros_like(g)
         return made
 
+    getter = _group_init(init)
+    slots = (
+        *(StateSlot(k, init=getter(k), wide=True) for k in ("left", "right", "qleft", "qright", "eigl", "eigr")),
+        StateSlot("exp_avg", init=getter("exp_avg")),
+    )
+
     @transform(
-        "left",
-        "right",
-        "qleft",
-        "qright",
-        "eigl",
-        "eigr",
-        "exp_avg",
+        slots,
         hyper=lambda group: {**h_beta1(group), **h_soap(group)},
         constants=lambda group: {
             "tick": group["step"] % count("precondition_frequency", group["precondition_frequency"]) == 0
         },
-        init=init,
-        wide=("left", "right", "qleft", "qright", "eigl", "eigr"),
         cost=_soap_cost,
         whole=True,
         seeds=True,
@@ -518,21 +623,15 @@ def kl_shampoo(heavy=False):
         if eig_r is not None:
             out = out * eig_r.clamp_min(eps_val).rsqrt().unsqueeze(-2)
         out = project(out, state, back=True)
-        accumulate(g, leaf, state, cells, True, heavy, eigs=(eig_l, eig_r), update_eigs=not cells["tick"])
+        accumulate(g, leaf, state, cells, True, kl_pinv, eigs=(eig_l, eig_r), update_eigs=not cells["tick"])
         if cells["tick"]:
             rotate(state, False, eps_val, transport=())
         if "left" in state and "right" in state:
-            left_m, right_m = promote(state["left"]), promote(state["right"])
-            lmax = left_m.abs().amax(dim=(-2, -1), keepdim=True)
-            rmax = right_m.abs().amax(dim=(-2, -1), keepdim=True)
-            both_pos = (lmax > 0) & (rmax > 0) & torch.isfinite(lmax) & torch.isfinite(rmax)
-            l_safe = torch.where(both_pos, lmax, torch.ones_like(lmax))
-            r_safe = torch.where(both_pos, rmax, torch.ones_like(rmax))
-            log_l, log_r = l_safe.log(), r_safe.log()
-            mid = (log_l + log_r) * 0.5
-            l_fac, r_fac = (mid - log_l).exp(), (mid - log_r).exp()
-            store(state["left"], left_m * l_fac)
-            store(state["right"], right_m * r_fac)
+            l_bal, r_bal, l_fac, r_fac = _balance_factors(
+                (promote(state["left"]), promote(state["right"])), batch=int(leaf.batched), return_scales=True
+            )
+            store(state["left"], l_bal)
+            store(state["right"], r_bal)
             store(state["eigl"], promote(state["eigl"]) * l_fac.squeeze(-1))
             store(state["eigr"], promote(state["eigr"]) * r_fac.squeeze(-1))
         return out.view_as(u)
@@ -546,13 +645,9 @@ def scion_spectral(u, leaf, state, cells):
     flat_dim = 2 if leaf.batched else 1
     flat = u.flatten(flat_dim)
     direction = newton_schulz(flat, dtype=_ns_dtype(leaf, u)).view_as(u)
-    leaf_ndim = u.ndim - (1 if leaf.batched else 0)
     out_dim = u.shape[1 if leaf.batched else 0]
     in_dim = u.shape[2 if leaf.batched else 1]
-    if leaf_ndim in (3, 4):
-        factor = math.sqrt(out_dim / max(in_dim, 1)) / max(math.prod(u.shape[flat_dim + 1 :]), 1)
-    else:
-        factor = math.sqrt(out_dim / max(flat.shape[-1], 1))
+    factor = _lr_scale(out_dim, in_dim, "spectral_norm") / max(math.prod(u.shape[flat_dim + 1 :]), 1)
     return direction * (factor * scalar(cells, "scale", u.dtype))
 
 
@@ -598,6 +693,8 @@ class Muon(Matrix):
     """Muon: an EMA (nesterov by default, heavy-ball with `heavyball_momentum`) orthogonalized
     for leaves of two or more dimensions; the rest take the EMA alone."""
 
+    use_hyperball = False
+
     def __init__(
         self,
         params: Any,
@@ -614,7 +711,27 @@ class Muon(Matrix):
     def bodies(self, defaults: Mapping[str, Any]) -> dict[str, tuple[Callable[..., Any], ...]]:
         nesterov, heavy = defaults["nesterov"], defaults["heavyball_momentum"]
         ema = (nesterov_momentum if nesterov else momentum) if heavy else (nesterov_ema if nesterov else exp_avg)
-        return {"matrix": (ema, orthogonalize), "vector": (ema,)}
+        tail = (orthogonalize, hyperball) if self.use_hyperball else (orthogonalize,)
+        return {"matrix": (ema, *tail), "vector": (ema,)}
+
+
+class MuonH(Muon):
+    """MuonH (arXiv:2606.16899): Muon with Hyperball Frobenius-sphere updates on matrices."""
+
+    use_hyperball = True
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 0.02,
+        betas: tuple[float, float] = (0.95, 0.99),
+        eps: float = 1e-8,
+        weight_decay: float = 0.0,
+        nesterov: bool = True,
+        heavyball_momentum: bool = False,
+        **options: Any,
+    ) -> None:
+        super().__init__(params, lr, betas, eps, weight_decay, nesterov, heavyball_momentum, **options)
 
 
 class MuonAdamW(Matrix):
@@ -654,24 +771,50 @@ class MuonLaProp(Matrix):
 
 
 class SOAPBase(Matrix):
-    """SOAP around the inner elementwise transform: `kl` for the KL-Shampoo factors (arXiv:2509.03378),
-    `heavy` for the Heavy rotation of the second moment; the group ticks every `precondition_frequency` steps."""
+    """SOAP around the inner elementwise transform: `kl` for KL-Shampoo factors (arXiv:2509.03378),
+    `transport_rms` for squared-overlap second-moment transport on basis refresh, and `kl_pinv` for
+    pseudo-inverse zeroing of sub-epsilon eigenvalues in KL factor updates; flags are stored in
+    `param_groups` so checkpoints serialize them."""
 
     inner = staticmethod(adam)
     kl = False
-    heavy = False
+    transport_rms = False
+    kl_pinv = False
+
+    def __init__(
+        self,
+        params: Any,
+        defaults: dict[str, Any],
+        *,
+        inner: Callable[..., Any] | None = None,
+        kl: bool | None = None,
+        transport_rms: bool | None = None,
+        kl_pinv: bool | None = None,
+        **options: Any,
+    ) -> None:
+        self._inner = self.inner if inner is None else inner
+        defaults["kl"] = self.kl if kl is None else bool(kl)
+        defaults["transport_rms"] = self.transport_rms if transport_rms is None else bool(transport_rms)
+        defaults["kl_pinv"] = self.kl_pinv if kl_pinv is None else bool(kl_pinv)
+        if defaults["kl_pinv"] and not defaults["kl"]:
+            raise ValueError("kl_pinv=True requires kl=True")
+        super().__init__(params, defaults, **options)
 
     def bodies(self, defaults: Mapping[str, Any]) -> dict[str, tuple[Callable[..., Any], ...]]:
         inner = getattr(self, "_inner", self.inner)
-        kl = getattr(self, "_kl", self.kl)
-        heavy = getattr(self, "_heavy", self.heavy)
-        return {"matrix": (soap(inner, kl, heavy),), "vector": (inner,)}
+        return {
+            "matrix": (
+                soap(inner, kl=defaults["kl"], transport_rms=defaults["transport_rms"], kl_pinv=defaults["kl_pinv"]),
+            ),
+            "vector": (inner,),
+        }
 
 
 class SOAP(SOAPBase):
     """SOAP (arXiv:2409.11321) with Adam (or any `inner` transform) inside the eigenbasis; leaves of
-    fewer than two dimensions take `inner` from their first step. Pass `kl=True` for KL-SOAP and
-    `heavy=True` for squared-overlap second-moment transport."""
+    fewer than two dimensions take `inner` from their first step. Pass `kl=True` for KL-SOAP,
+    `transport_rms=True` for squared-overlap second-moment transport, and `kl_pinv=True` (with
+    `kl=True`) for pseudo-inverse zeroing of sub-epsilon eigenvalues."""
 
     def __init__(
         self,
@@ -685,35 +828,23 @@ class SOAP(SOAPBase):
         max_precond_dim: int = 2048,
         inner: Callable[..., Any] | None = None,
         kl: bool | None = None,
-        heavy: bool | None = None,
+        transport_rms: bool | None = None,
+        kl_pinv: bool | None = None,
         **options: Any,
     ) -> None:
-        self._inner = self.inner if inner is None else inner
-        self._kl = self.kl if kl is None else bool(kl)
-        self._heavy = self.heavy if heavy is None else bool(heavy)
-        super().__init__(params, arguments(locals(), "inner", "kl", "heavy"), **options)
-
-
-class KLSOAP(SOAP):
-    """SOAP using KL-Shampoo coupled whitened Kronecker factors."""
-
-    kl = True
-
-
-class HeavySOAP(SOAP):
-    """SOAP that transports the diagonal RMS second moment through squared basis overlaps on refresh."""
-
-    heavy = True
-
-
-class HeavyKLSOAP(SOAP):
-    """KLSOAP with squared-overlap second-moment transport on basis refresh."""
-
-    kl = heavy = True
+        super().__init__(
+            params,
+            arguments(locals(), "inner", "kl", "transport_rms", "kl_pinv"),
+            inner=inner,
+            kl=kl,
+            transport_rms=transport_rms,
+            kl_pinv=kl_pinv,
+            **options,
+        )
 
 
 class SOAPNAdam(SOAPBase):
-    """SOAP with NAdam inside the eigenbasis."""
+    """SOAP preset with NAdam inside the eigenbasis."""
 
     inner = staticmethod(nadam)
 
@@ -729,20 +860,24 @@ class SOAPNAdam(SOAPBase):
         max_precond_dim: int = 2048,
         momentum_decay: float = 4e-3,
         inner: Callable[..., Any] | None = None,
+        kl: bool | None = None,
+        transport_rms: bool | None = None,
+        kl_pinv: bool | None = None,
         **options: Any,
     ) -> None:
-        self._inner = self.inner if inner is None else inner
-        super().__init__(params, arguments(locals(), "inner"), **options)
-
-
-class HeavySOAPNAdam(SOAPNAdam):
-    """SOAPNAdam with squared-overlap second-moment transport on basis refresh."""
-
-    heavy = True
+        super().__init__(
+            params,
+            arguments(locals(), "inner", "kl", "transport_rms", "kl_pinv"),
+            inner=inner,
+            kl=kl,
+            transport_rms=transport_rms,
+            kl_pinv=kl_pinv,
+            **options,
+        )
 
 
 class SOAPAdEMAMix(SOAPBase):
-    """SOAP with AdEMAMix inside the eigenbasis."""
+    """SOAP preset with AdEMAMix inside the eigenbasis."""
 
     inner = staticmethod(ademamix)
 
@@ -760,41 +895,51 @@ class SOAPAdEMAMix(SOAPBase):
         beta3_warmup: int | None = None,
         alpha_warmup: int | None = None,
         inner: Callable[..., Any] | None = None,
+        kl: bool | None = None,
+        transport_rms: bool | None = None,
+        kl_pinv: bool | None = None,
         **options: Any,
     ) -> None:
-        self._inner = self.inner if inner is None else inner
-        super().__init__(params, arguments(locals(), "inner"), **options)
-
-
-class HeavySOAPAdEMAMix(SOAPAdEMAMix):
-    """SOAPAdEMAMix with squared-overlap second-moment transport on basis refresh."""
-
-    heavy = True
+        super().__init__(
+            params,
+            arguments(locals(), "inner", "kl", "transport_rms", "kl_pinv"),
+            inner=inner,
+            kl=kl,
+            transport_rms=transport_rms,
+            kl_pinv=kl_pinv,
+            **options,
+        )
 
 
 class SOLP(SOAP):
-    """SOAP with LaProp inside the eigenbasis."""
+    """SOAP preset with LaProp inside the eigenbasis."""
 
     inner = staticmethod(laprop)
 
 
-class HeavySOLP(SOLP):
-    """SOLP with squared-overlap second-moment transport on basis refresh."""
+class KLShampoo(Matrix):
+    """KL-Shampoo: Kronecker preconditioner on a raw first moment, no Adam. Pass `kl_pinv=True` for
+    pseudo-inverse zeroing of sub-epsilon eigenvalues in factor updates."""
 
-    heavy = True
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 3e-3,
+        betas: tuple[float, float] = (0.9, 0.95),
+        shampoo_beta: float = 0.95,
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        precondition_frequency: int = 2,
+        max_precond_dim: int = 2048,
+        kl_pinv: bool = False,
+        **options: Any,
+    ) -> None:
+        defaults = arguments(locals(), "kl_pinv")
+        defaults["kl_pinv"] = bool(kl_pinv)
+        super().__init__(params, defaults, **options)
 
-
-class KLShampoo(SOAP):
-    """KL-Shampoo: Kronecker preconditioner on a raw first moment, no Adam."""
-
-    def bodies(self, defaults):
-        return {"matrix": (kl_shampoo(self.heavy),), "vector": (exp_avg,)}
-
-
-class HeavyKLShampoo(KLShampoo):
-    """KL-Shampoo with heavy-mode zeroing of sub-epsilon eigenvalues in factor updates."""
-
-    heavy = True
+    def bodies(self, defaults: Mapping[str, Any]) -> dict[str, tuple[Callable[..., Any], ...]]:
+        return {"matrix": (kl_shampoo(kl_pinv=defaults["kl_pinv"]),), "vector": (exp_avg,)}
 
 
 class Scion(Matrix):
@@ -818,8 +963,7 @@ class Scion(Matrix):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
-        if closure is None and not self.state and _called_by_dcp_init_optim_state():
-            self.init_state()
+        if _dcp_or_eval_guard(self, closure, check_eval=False):
             return None
         loss = None
         if closure is not None:
@@ -842,6 +986,7 @@ class Scion(Matrix):
 
 _PSGD_GEOMETRIES = ("eq", "q0.5eq1.5", "qeq", "quad", "quad4p", "pro4p")
 _PSGD_DIRECT_P = frozenset(("quad4p", "pro4p"))
+_MEMORY_SAVE_MODES = (None, "one_diag", "smart_one_diag", "one_triu", "all_diag")
 _F32_EPS = torch.finfo(torch.float32).eps
 _PRECOND_DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
@@ -876,6 +1021,8 @@ def _psgd_precond_dtype(group, fallback):
 def _psgd_rel_damping(p_dtype):
     if p_dtype is torch.bfloat16:
         return 2.0**-8
+    if p_dtype is torch.float16:
+        return 2.0**-10
     if p_dtype is torch.float64:
         return torch.finfo(torch.float64).eps
     return 2.0**-24
@@ -893,6 +1040,35 @@ def _annealed_value(base, minimum, decay, step, flat_start):
     return max(minimum, base * decay ** max(step - flat_start, 0))
 
 
+def _check_memory_save_mode(mode):
+    if mode not in _MEMORY_SAVE_MODES:
+        raise ValueError(f"invalid memory_save_mode={mode!r}; expected one of {_MEMORY_SAVE_MODES}")
+    return mode
+
+
+def _default_procrustes_max_step(geo):
+    if geo == "pro4p":
+        return 1.0 / 3.0
+    if geo == "q0.5eq1.5":
+        return 0.125
+    return 0.5
+
+
+def _resolve_procrustes_steps(geo, ps_raw):
+    ps = (2 if geo == "pro4p" else 1) if ps_raw is None else count("procrustes_steps", ps_raw)
+    if geo != "pro4p" and ps != 1:
+        raise ValueError(f"procrustes_steps={ps!r} is only supported when geometry='pro4p'")
+    return ps
+
+
+def _max_norm_row(a):
+    norms = a.norm(dim=-1)
+    if a.ndim == 2:
+        return a.index_select(0, norms.argmax().view(1)), norms.max()
+    idx = norms.argmax(dim=-1).view(-1, 1, 1).expand(-1, 1, a.shape[-1])
+    return a.gather(1, idx), norms.amax(dim=-1, keepdim=True)
+
+
 def _norm_lower_bound(m, counter, subspace_dim, half_iters, spd, offset=0, size=None):
     """Deterministic subspace spectral-norm lower bound (psgd.py norm_lower_bound_spd / _skh)."""
     dtype = m.dtype
@@ -906,12 +1082,7 @@ def _norm_lower_bound(m, counter, subspace_dim, half_iters, spd, offset=0, size=
     v = hash_normal(
         torch.empty((*a.shape[:-2], subspace_dim, d), dtype=dtype, device=a.device), counter, offset=offset, size=size
     )
-    row_norms = a.norm(dim=-1)
-    if a.ndim == 2:
-        row = a.index_select(0, row_norms.argmax().view(1))
-    else:
-        idx = row_norms.argmax(dim=-1).view(-1, 1, 1).expand(-1, 1, d)
-        row = a.gather(1, idx)
+    row, _ = _max_norm_row(a)
     sign = torch.where((row * v).sum(dim=-1, keepdim=True) >= 0, 1.0, -1.0).to(dtype)
     v = row + sign * v
     for _ in range(half_iters):
@@ -931,8 +1102,7 @@ def norm_lower_bound_skh(m, counter, subspace_dim=32, half_iters=2, offset=0, si
     return _norm_lower_bound(m, counter, subspace_dim, half_iters, False, offset=offset, size=size)
 
 
-def procrustes_step2(q, max_step_size=0.125, counter=None, subspace_dim=0, half_iters=2, offset=0, size=None):
-    """2nd-order online orthogonal Procrustes update."""
+def _procrustes_prep(q, counter, subspace_dim, half_iters, offset, size):
     dtype = q.dtype
     min_normal = torch.finfo(dtype).smallest_normal
     r = (q.mT - q).contiguous()
@@ -944,32 +1114,30 @@ def procrustes_step2(q, max_step_size=0.125, counter=None, subspace_dim=0, half_
     r = r / (batch_view(bound, r) + min_normal)
     rq = r @ q
     rrq = r @ rq
-    tr_rq = rq.diagonal(dim1=-2, dim2=-1).sum(-1)
-    tr_rrq = rrq.diagonal(dim1=-2, dim2=-1).sum(-1)
+    acc = torch.float64 if dtype is torch.float64 else torch.float32
+    tr_rq = rq.diagonal(dim1=-2, dim2=-1).sum(-1).to(acc)
+    tr_rrq = rrq.diagonal(dim1=-2, dim2=-1).sum(-1).to(acc)
+    return dtype, r, rq, rrq, tr_rq, tr_rrq
+
+
+def procrustes_step2(q, max_step_size=0.125, counter=None, subspace_dim=0, half_iters=2, offset=0, size=None):
+    """2nd-order online orthogonal Procrustes update."""
+    dtype, _, rq, rrq, tr_rq, tr_rrq = _procrustes_prep(q, counter, subspace_dim, half_iters, offset, size)
     c2_safe = torch.where(tr_rrq < 0, tr_rrq, -torch.ones_like(tr_rrq))
     a = batch_view(
-        torch.where(tr_rrq < 0, (-tr_rq / c2_safe).clamp(0.0, max_step_size), torch.full_like(tr_rq, max_step_size)), q
+        torch.where(tr_rrq < 0, (-tr_rq / c2_safe).clamp(0.0, max_step_size), torch.full_like(tr_rq, max_step_size)).to(
+            dtype
+        ),
+        q,
     )
     return q + a * (rq + 0.5 * a * rrq)
 
 
 def procrustes_step3(q, max_step_size=1.0 / 3.0, counter=None, subspace_dim=0, half_iters=2, offset=0, size=None):
     """Branchless 3rd-order online orthogonal Procrustes update."""
-    dtype = q.dtype
-    min_normal = torch.finfo(dtype).smallest_normal
-    r = (q.mT - q).contiguous()
-    bound = (
-        norm_lower_bound_skh(r, counter, subspace_dim, half_iters, offset=offset, size=size)
-        if subspace_dim > 0 and counter is not None
-        else max_singular_value(r, half_iters)
-    )
-    r = r / (batch_view(bound, r) + min_normal)
-    rq = r @ q
-    rrq = r @ rq
+    dtype, r, rq, rrq, tr_rq, tr_rrq = _procrustes_prep(q, counter, subspace_dim, half_iters, offset, size)
     rrrq = r @ rrq
     acc = torch.float64 if dtype is torch.float64 else torch.float32
-    tr_rq = rq.diagonal(dim1=-2, dim2=-1).sum(-1).to(acc)
-    tr_rrq = rrq.diagonal(dim1=-2, dim2=-1).sum(-1).to(acc)
     tr_rrrq = rrrq.diagonal(dim1=-2, dim2=-1).sum(-1).to(acc)
     active = (tr_rq > 0) & (tr_rrrq < 0)
     safe_den = torch.where(active, 0.75 * tr_rrrq, -torch.ones_like(tr_rrrq))
@@ -981,7 +1149,8 @@ def procrustes_step3(q, max_step_size=1.0 / 3.0, counter=None, subspace_dim=0, h
 
 def kron_diag(shape, group):
     """Which dimensions take a diagonal factor."""
-    mode, k = group["memory_save_mode"], len(shape)
+    mode = _check_memory_save_mode(group["memory_save_mode"])
+    k = len(shape)
     max_skew = group.get("max_skew")
     total = math.prod(shape) if shape else 1
     flags = [
@@ -995,12 +1164,12 @@ def kron_diag(shape, group):
     if mode == "one_diag" or (mode == "smart_one_diag" and k >= 2 and sorted(shape)[-1] > sorted(shape)[-2]):
         flags[largest] = True
     elif mode == "one_triu":
-        smallest = min(range(k), key=lambda i: shape[i])
-        flags = [i != smallest for i in range(k)]
+        candidates = [i for i, f in enumerate(flags) if not f]
+        if candidates:
+            smallest = min(candidates, key=lambda i: shape[i])
+            flags = [i != smallest for i in range(k)]
     elif mode == "all_diag":
         flags = [True] * k
-    elif mode not in (None, "one_diag", "smart_one_diag"):
-        raise ValueError(f"invalid memory_save_mode={mode!r}")
     return flags
 
 
@@ -1018,14 +1187,16 @@ def kron_scale(g):
     return math.exp(-(4.0 * math.log(top) + math.log(total_sum4) - math.log(g.numel())) / 16.0)
 
 
-def kron_init(param, grad, group, dtype):
+def kron_init(param, grad, group, dtype, default_geometry="eq"):
     p_dtype = _psgd_precond_dtype(group, dtype)
+    geo = group.get("geometry", default_geometry)
     shape = tuple(grad.shape) or (1,)
     scale = kron_scale(grad)
-    if group.get("geometry", "eq") in _PSGD_DIRECT_P:
+    if geo in _PSGD_DIRECT_P:
         scale = scale * scale
     factor_scale = scale ** (1.0 / len(shape))
     made = {}
+    cache_ok = bool(group.get("cached")) and geo not in _PSGD_DIRECT_P
     for i, (size, diag) in enumerate(zip(shape, kron_diag(shape, group))):
         made[f"q{i}"] = factor_scale * (
             torch.ones(size, dtype=p_dtype, device=grad.device)
@@ -1033,7 +1204,7 @@ def kron_init(param, grad, group, dtype):
             else torch.eye(size, dtype=p_dtype, device=grad.device)
         )
         made[f"lb{i}"] = torch.zeros((), dtype=torch.float64, device=grad.device)
-        if group["cached"]:
+        if cache_ok:
             made[f"c{i}"] = made[f"q{i}"].square() if diag else made[f"q{i}"].T @ made[f"q{i}"]
     return made
 
@@ -1042,60 +1213,58 @@ def h_kron(group, default_geometry="eq"):
     geo = group.get("geometry", default_geometry)
     if geo not in _PSGD_GEOMETRIES:
         raise ValueError(f"invalid PSGD geometry={geo!r}; expected one of {_PSGD_GEOMETRIES}")
+    _check_memory_save_mode(group.get("memory_save_mode"))
     base_lr = checked("precond_lr", group["precond_lr"], 0.0, low_open=True)
-    min_lr = checked("precond_lr_min", group.get("precond_lr_min", base_lr), 0.0, low_open=True)
+    min_raw = group.get("precond_lr_min")
+    min_lr = base_lr if min_raw is None else checked("precond_lr_min", min_raw, 0.0, low_open=True)
     lr_decay = checked("precond_lr_decay", group.get("precond_lr_decay", 1.0), 0.0, 1.0, low_open=True)
     flat_start = checked("flat_start", group["flat_start"], 0.0)
     checked("min_prob", group["min_prob"], 0.0, 1.0)
     checked("max_prob", group["max_prob"], 0.0, 1.0)
     checked("decay", group["decay"], 0.0, 1.0, low_open=True)
     count("precond_update_power_iterations", group["precond_update_power_iterations"])
-    if "relative_damping" in group and group["relative_damping"] is not None:
-        checked("relative_damping", group["relative_damping"], 0.0)
-    if "subspace_dim" in group and group["subspace_dim"] is not None:
+    rel_raw = group.get("relative_damping")
+    if rel_raw is not None:
+        checked("relative_damping", rel_raw, 0.0)
+    if group.get("subspace_dim") is not None:
         count("subspace_dim", group["subspace_dim"], low=0)
     max_skew = group.get("max_skew")
     if max_skew is not None and not (isinstance(max_skew, (int, float)) and max_skew == math.inf):
         checked("max_skew", max_skew, 0.0)
-    if "procrustes_max_step" in group:
+    if group.get("procrustes_max_step") is not None:
         checked("procrustes_max_step", group["procrustes_max_step"], 0.0, 0.5, low_open=True)
     if "balance_every" in group:
         count("balance_every", group["balance_every"])
-    if "procrustes_steps" in group:
-        count("procrustes_steps", group["procrustes_steps"])
-    if group.get("adjust_lr") not in (None, "muon"):
-        raise ValueError(f"invalid adjust_lr={group['adjust_lr']!r}; expected None or 'muon'")
+    _resolve_procrustes_steps(geo, group.get("procrustes_steps"))
+    _check_lr_scale(group.get("adjust_lr"), (None, "inv_sqrt_in"))
     if "precond_dtype" in group:
         _normalize_precond_dtype(group["precond_dtype"])
-    if "relative_damping" not in group:
-        rel = _F32_EPS
-    elif group["relative_damping"] is None:
-        rel = -1.0
-    else:
-        rel = float(group["relative_damping"])
-    return {
+    cells = {
         "precond_lr": _annealed_value(base_lr, min_lr, lr_decay, group.get("step", 0), flat_start),
         "lower_bound_beta": checked("lower_bound_beta", group["lower_bound_beta"], 0.0, 1.0, high_open=True),
         "dampening": checked("dampening", group["dampening"]),
-        "relative_damping": rel,
-        "balance": 1.0 if group.get("balance_tick", True) else 0.0,
     }
+    if rel_raw is not None:
+        cells["relative_damping"] = float(rel_raw)
+    return cells
 
 
 def _kron_constants(group, default_geometry="eq"):
     geo = group.get("geometry", default_geometry)
-    sub_dim = (
-        0 if "subspace_dim" not in group else (None if group["subspace_dim"] is None else int(group["subspace_dim"]))
-    )
+    rel_raw = group.get("relative_damping")
+    sub_raw = group.get("subspace_dim")
+    pm_raw = group.get("procrustes_max_step")
     return {
         "tick": bool(group.get("tick", True)),
         "use_cache": bool(group.get("use_cache", False)),
+        "balance_tick": bool(group.get("balance_tick", True)),
         "momentum_into_precond_update": bool(group.get("momentum_into_precond_update", True)),
         "power_iterations": int(group.get("precond_update_power_iterations", 2)),
         "geometry": geo,
-        "subspace_dim": sub_dim,
-        "procrustes_max_step": float(group.get("procrustes_max_step", 0.5)),
-        "procrustes_steps": int(group.get("procrustes_steps", 1)),
+        "auto_rel_damping": rel_raw is None,
+        "subspace_dim": None if sub_raw is None else int(sub_raw),
+        "procrustes_max_step": _default_procrustes_max_step(geo) if pm_raw is None else float(pm_raw),
+        "procrustes_steps": _resolve_procrustes_steps(geo, group.get("procrustes_steps")),
         "adjust_lr": group.get("adjust_lr"),
         "direct_p": geo in _PSGD_DIRECT_P,
         "keep_narrow": group.get("precond_dtype") is not None,
@@ -1104,6 +1273,11 @@ def _kron_constants(group, default_geometry="eq"):
 
 def _psgd_factor(x, keep_narrow):
     return raw(x) if keep_narrow else promote(x)
+
+
+def _psgd_apply_factor(x, keep_narrow):
+    f = _psgd_factor(x, keep_narrow)
+    return f.to(torch.float32) if f.dtype is torch.float16 else f
 
 
 def _kron_cost(param, group):
@@ -1133,37 +1307,32 @@ def along(x, i, q, transpose=False, batch=0):
     return out.movedim(-1, i + batch)
 
 
-def _balance_factors(qs, batch=0, active=None):
+def _balance_factors(qs, batch=0, *, return_scales=False):
     ndim = len(qs)
     if ndim <= 1:
-        return qs
-    scale_dt = torch.float32 if qs[0].dtype is torch.bfloat16 else qs[0].dtype
+        return (qs, [None] * ndim) if return_scales else qs
+    scale_dt = torch.float32 if qs[0].dtype in (torch.bfloat16, torch.float16) else qs[0].dtype
     maxes = [q.abs().amax(dim=tuple(range(batch, q.ndim))).to(scale_dt) for q in qs]
     all_pos = maxes[0] > 0
     for m in maxes[1:]:
         all_pos = all_pos & (m > 0)
     all_pos = all_pos & torch.stack([torch.isfinite(m) for m in maxes]).all(0)
-    if active is not None:
-        all_pos = all_pos & (active > 0.5)
     safe_logs = [torch.where(all_pos, m, torch.ones_like(m)).log() for m in maxes]
     mean = sum(safe_logs) / ndim
-    return [
-        q * batch_view(torch.where(all_pos, (mean - log).exp(), torch.ones_like(log)).to(q.dtype), q)
+    factors = [
+        batch_view(torch.where(all_pos, (mean - log).exp(), torch.ones_like(log)).to(q.dtype), q)
         for q, log in zip(qs, safe_logs)
     ]
+    balanced = [q * f for q, f in zip(qs, factors)]
+    return (*balanced, *factors) if return_scales else balanced
 
 
 def _power_init(m):
     tiny = torch.finfo(m.dtype).tiny
     top = m.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(tiny)
     scaled = m / top
-    norms = scaled.norm(dim=-1)
-    if m.ndim == 2:
-        x = scaled.index_select(0, norms.argmax().view(1)).squeeze(0) / norms.max().clamp_min(tiny)
-    else:
-        idx = norms.argmax(dim=-1).view(-1, 1, 1).expand(-1, 1, m.shape[-1])
-        x = scaled.gather(1, idx).squeeze(1) / norms.amax(dim=-1, keepdim=True).clamp_min(tiny)
-    return scaled, x, top.squeeze(-1).squeeze(-1)
+    row, row_norm = _max_norm_row(scaled)
+    return scaled, row.squeeze(-2) / row_norm.clamp_min(tiny), top.squeeze(-1).squeeze(-1)
 
 
 def max_eigenvalue(m, iterations):
@@ -1193,14 +1362,16 @@ def lower_bound(ell, lb, beta):
     return ell
 
 
-def probe(g, leaf, cells, sharded=False):
+def probe(g, leaf, cells, sharded=False, rel_dtype=None):
     """Probe pair: V standard normal from counter-hash, H = g + (dampening + rel * |g|) * V."""
     dtype = g.dtype
-    if "relative_damping" in cells:
-        rel_cell = cells["relative_damping"].to(dtype)
-        rel = torch.where(rel_cell >= 0, rel_cell, _psgd_rel_damping(dtype))
+    r_dt = dtype if rel_dtype is None else rel_dtype
+    if cells.get("auto_rel_damping", False):
+        rel = _psgd_rel_damping(r_dt)
+    elif "relative_damping" in cells:
+        rel = scalar(cells, "relative_damping", dtype)
     else:
-        rel = _F32_EPS
+        rel = 2.0**-10 if r_dt is torch.float16 else _F32_EPS
     v = hash_normal(g, leaf.step, leaf.offset, leaf.size) if sharded else hash_normal(g, leaf.step)
     return v, g + (scalar(cells, "dampening", dtype) + rel * g.abs()) * v
 
@@ -1219,114 +1390,149 @@ def _psgd_bound(m, leaf, sub_dim, half_iters, offset):
     )
 
 
+def _psgd_safe_q(q, min_normal):
+    min_t = q.new_full((), min_normal)
+    return torch.where(q.abs() >= min_normal, q, torch.where(q >= 0, min_t, -min_t))
+
+
+def _psgd_diag_step(q, cov_or_t1, target_or_t2, geo, precond_lr, lb, cells, scale_dt, work_dt, min_normal, reduce_fn):
+    if geo == "eq":
+        ell = lower_bound(reduce_fn(cov_or_t1 + target_or_t2), lb, cells["lower_bound_beta"])
+        step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(work_dt), q)
+        return q - q * (cov_or_t1 - target_or_t2) * step
+    ell = lower_bound(reduce_fn(cov_or_t1) + target_or_t2, lb, cells["lower_bound_beta"])
+    step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(work_dt), q)
+    if geo in ("quad", "quad4p"):
+        gain = 1.0 - ((0.5 if geo == "quad" else 1.0) * step) * (cov_or_t1 - target_or_t2)
+        return q * (gain * gain)
+    return q - q * (step * (cov_or_t1 - target_or_t2))
+
+
+def _psgd_diag_step_scaled(q, cov_s, target, s2, geo, plr64, lb, cells, work_dt, min_normal, reduce_fn):
+    ell = lower_bound(reduce_fn(cov_s).double() * s2 + target, lb, cells["lower_bound_beta"])
+    denom = ell.clamp_min(min_normal)
+    step_cov = batch_view((plr64 * s2 / denom).to(work_dt), q)
+    step_tgt = batch_view((plr64 * target / denom).to(work_dt), q)
+    diff = step_cov * cov_s - step_tgt
+    if geo in ("quad", "quad4p"):
+        gain = 1.0 - (0.5 if geo == "quad" else 1.0) * diff
+        return q * (gain * gain)
+    return q - q * diff
+
+
+def _tri_solve(q, rhs, *, upper, left, work_dt):
+    if work_dt in (torch.bfloat16, torch.float16):
+        return torch.linalg.solve_triangular(q.float(), rhs.float(), upper=upper, left=left).to(work_dt)
+    return torch.linalg.solve_triangular(q, rhs, upper=upper, left=left)
+
+
+def _store_kron_factor(state, i, q, batch, p_dtype, direct_p):
+    store(state[f"q{i}"], q.to(p_dtype))
+    if f"c{i}" in state and not direct_p:
+        store(state[f"c{i}"], (q.square() if q.ndim == 1 + batch else _gram_right(q)).to(p_dtype))
+
+
 def kron_update(g, leaf, state, cells, ndim):
     """Unified Kronecker whitening factor update for eq, q0.5eq1.5, qeq, quad, quad4p, and pro4p."""
-    geo = cells["geometry"]
-    direct_p = cells["direct_p"]
+    geo, direct_p, keep_narrow = cells["geometry"], cells["direct_p"], cells["keep_narrow"]
     batch = 1 if leaf.batched else 0
-    keep_narrow = cells["keep_narrow"]
     qs = [_psgd_factor(state[f"q{i}"], keep_narrow) for i in range(ndim)]
     p_dtype = qs[0].dtype
-    scale_dt = torch.float32 if p_dtype is torch.bfloat16 else p_dtype
-    min_normal = torch.finfo(p_dtype).smallest_normal
-    gw = g.to(p_dtype)
-    qs = _balance_factors(qs, batch=batch, active=cells["balance"])
-    v, h = probe(gw, leaf, cells)
+    scale_dt = torch.float32 if p_dtype in (torch.bfloat16, torch.float16) else p_dtype
+    # Promote fp16 intermediates to fp32 so cov, target, step, solve, and Procrustes stay finite across scales.
+    work_dt = torch.float32 if p_dtype is torch.float16 else p_dtype
+    min_normal = torch.finfo(work_dt).smallest_normal
+    gw = g.to(work_dt)
+    if work_dt is not p_dtype:
+        qs = [q.to(work_dt) for q in qs]
+    if cells["balance_tick"]:
+        qs = _balance_factors(qs, batch=batch)
+    v, h = probe(gw, leaf, cells, rel_dtype=p_dtype)
     sub_dim = _psgd_subspace_dim(p_dtype, cells["subspace_dim"])
     half_iters = cells["power_iterations"]
     precond_lr = scalar(cells, "precond_lr", scale_dt)
+
+    def _reduce_max(x):
+        return x.amax(-1)
+
     if geo == "eq":
         a, b = h, v
         for i, q in enumerate(qs):
             if q.ndim == 1 + batch:
                 continue
+            a = along(a, i, q, batch=batch)
             if ndim == 2 and i == 0:
-                a = along(a, i, q, batch=batch)
-                if p_dtype is torch.bfloat16:
-                    b = torch.linalg.solve_triangular(q.mT.float(), b.float(), upper=False, left=True).to(p_dtype)
-                else:
-                    b = torch.linalg.solve_triangular(q.mT, b, upper=False, left=True)
+                b = _tri_solve(q.mT, b, upper=False, left=True, work_dt=work_dt)
             else:
-                a = along(a, i, q, batch=batch)
                 moved = b.movedim(i + batch, -1)
                 rhs = moved.reshape(moved.shape[0], -1, q.shape[-1]) if batch else moved.reshape(-1, q.shape[-1])
-                if p_dtype is torch.bfloat16:
-                    solved = torch.linalg.solve_triangular(q.float(), rhs.float(), upper=True, left=False).to(p_dtype)
-                else:
-                    solved = torch.linalg.solve_triangular(q, rhs, upper=True, left=False)
-                b = solved.view(moved.shape).movedim(-1, i + batch)
+                b = _tri_solve(q, rhs, upper=True, left=False, work_dt=work_dt).view(moved.shape).movedim(-1, i + batch)
         for i, q in enumerate(qs):
             if q.ndim == 1 + batch:
                 view_shape = ([q.shape[0]] if batch else []) + [1] * ndim
                 view_shape[i + batch] = -1
-                q_safe = torch.where(q.abs() >= min_normal, q, torch.where(q >= 0, min_normal, -min_normal))
-                a, b = a * q.view(view_shape), b / q_safe.view(view_shape)
+                a, b = a * q.view(view_shape), b / _psgd_safe_q(q, min_normal).view(view_shape)
         for i, q in enumerate(qs):
             lb = state[f"lb{i}"]
             if q.ndim == 1 + batch:
                 if ndim == 2 and i == 0:
                     t1, t2 = a.square().sum(-1), b.square().sum(-1)
                 else:
-                    ai, bi = _kron_flatten(a, i, batch), _kron_flatten(b, i, batch)
                     sum_dim = 1 if batch else 0
-                    t1, t2 = ai.square().sum(sum_dim), bi.square().sum(sum_dim)
-                ell = lower_bound((t1 + t2).amax(-1), lb, cells["lower_bound_beta"])
-                step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(p_dtype), q)
-                q = q - q * (t1 - t2) * step
+                    t1, t2 = (
+                        _kron_flatten(a, i, batch).square().sum(sum_dim),
+                        _kron_flatten(b, i, batch).square().sum(sum_dim),
+                    )
+                q = _psgd_diag_step(q, t1, t2, geo, precond_lr, lb, cells, scale_dt, work_dt, min_normal, _reduce_max)
             else:
                 if ndim == 2 and i == 0:
                     t1, t2 = _gram_left(a), _gram_left(b)
                 else:
-                    ai, bi = _kron_flatten(a, i, batch), _kron_flatten(b, i, batch)
-                    t1, t2 = _gram_right(ai), _gram_right(bi)
+                    t1, t2 = _gram_right(_kron_flatten(a, i, batch)), _gram_right(_kron_flatten(b, i, batch))
                 ell = lower_bound(
                     _psgd_bound(t1 + t2, leaf, sub_dim, half_iters, 17 + i * 31), lb, cells["lower_bound_beta"]
                 )
-                step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(p_dtype), q)
+                step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(work_dt), q)
                 q = q - (t1 - t2).triu() @ q * step
-            store(state[f"q{i}"], q)
-            if f"c{i}" in state:
-                store(state[f"c{i}"], q.square() if q.ndim == 1 + batch else _gram_right(q))
+            _store_kron_factor(state, i, q, batch, p_dtype, direct_p)
         return
     pg = _apply_kron_list(h, qs, ndim, batch, sqrt=direct_p, use_cache=False)
     total = gw.numel() // gw.shape[0] if batch else gw.numel()
+    # Max-scale pg before squaring/Gram and accumulate ell in fp64 so extreme finite grads never form 0 * inf = NaN.
+    pg_s_scale = safe_scale(pg.abs().amax(dim=tuple(range(batch, pg.ndim)), keepdim=True).to(scale_dt))
+    pg_s = (pg.to(scale_dt) / pg_s_scale).to(work_dt)
+    s2 = pg_s_scale.reshape(-1 if batch else ()).double().square()
+    plr64 = cells["precond_lr"].to(torch.float64)
     for i, q in enumerate(qs):
         lb = state[f"lb{i}"]
         target = total / q.shape[-1]
         if q.ndim == 1 + batch:
-            cov = (
-                pg.square().sum(-1)
+            cov_s = (
+                pg_s.square().sum(-1)
                 if (ndim == 2 and i == 0)
-                else _kron_flatten(pg, i, batch).square().sum(1 if batch else 0)
+                else _kron_flatten(pg_s, i, batch).square().sum(1 if batch else 0)
             )
-            ell = lower_bound(cov.amax(-1) + target, lb, cells["lower_bound_beta"])
-            step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(p_dtype), q)
-            if geo == "quad":
-                gain = 1.0 - (0.5 * step) * (cov - target)
-                q = q * (gain * gain)
-            elif geo == "quad4p":
-                gain = 1.0 - step * (cov - target)
-                q = q * (gain * gain)
-            else:
-                q = q - q * (step * (cov - target))
+            q = _psgd_diag_step_scaled(q, cov_s, target, s2, geo, plr64, lb, cells, work_dt, min_normal, _reduce_max)
         else:
-            cov = _gram_left(pg) if (ndim == 2 and i == 0) else _gram_right(_kron_flatten(pg, i, batch))
+            cov_s = _gram_left(pg_s) if (ndim == 2 and i == 0) else _gram_right(_kron_flatten(pg_s, i, batch))
             ell = lower_bound(
-                _psgd_bound(cov, leaf, sub_dim, half_iters, 17 + i * 31) + target, lb, cells["lower_bound_beta"]
+                _psgd_bound(cov_s, leaf, sub_dim, half_iters, 17 + i * 31).double() * s2 + target,
+                lb,
+                cells["lower_bound_beta"],
             )
-            step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(p_dtype), q)
+            denom = ell.clamp_min(min_normal)
+            step_cov = batch_view((plr64 * s2 / denom).to(work_dt), q)
+            step_tgt = batch_view((plr64 * target / denom).to(work_dt), q)
             if geo == "qeq":
-                q = q - step * (q @ cov - q * target)
-            elif geo == "quad":
-                p = q - (0.5 * step) * (cov @ q - target * q)
-                p = p - (0.5 * step) * (p @ cov - p * target)
-                q = 0.5 * (p + p.mT)
-            elif geo == "quad4p":
-                p = q - step * (cov @ q - target * q)
-                p = p - step * (p @ cov - p * target)
+                q = q - (step_cov * (q @ cov_s) - step_tgt * q)
+            elif geo in ("quad", "quad4p"):
+                c = 0.5 if geo == "quad" else 1.0
+                sc, st = c * step_cov, c * step_tgt
+                p = q - (sc * (cov_s @ q) - st * q)
+                p = p - (sc * (p @ cov_s) - st * p)
                 q = 0.5 * (p + p.mT)
             elif geo == "pro4p":
-                q = q - step * (cov @ q - target * q)
+                q = q - (step_cov * (cov_s @ q) - step_tgt * q)
                 for pstep in range(cells["procrustes_steps"]):
                     q = procrustes_step3(
                         q,
@@ -1337,7 +1543,7 @@ def kron_update(g, leaf, state, cells, ndim):
                         offset=101 + i * 31 + pstep * 7,
                     )
             else:
-                q = q - step * (cov @ q - target * q)
+                q = q - (step_cov * (cov_s @ q) - step_tgt * q)
                 q = procrustes_step2(
                     q,
                     max_step_size=cells["procrustes_max_step"],
@@ -1346,9 +1552,7 @@ def kron_update(g, leaf, state, cells, ndim):
                     half_iters=half_iters,
                     offset=101 + i * 31,
                 )
-        store(state[f"q{i}"], q)
-        if f"c{i}" in state:
-            store(state[f"c{i}"], q.square() if q.ndim == 1 + batch else _gram_right(q))
+        _store_kron_factor(state, i, q, batch, p_dtype, direct_p)
 
 
 def _apply_kron_list(u, qs, ndim, batch, *, sqrt=False, use_cache=False):
@@ -1380,40 +1584,29 @@ def _apply_kron_list(u, qs, ndim, batch, *, sqrt=False, use_cache=False):
     return u
 
 
-def kron_keys(group, param=None):
+def _kron_slots(group, param=None, init_getter=None, default_geometry="eq"):
     if param is None:
         return ()
     ndim = max(param.ndim, 1)
-    return (
-        tuple(f"q{i}" for i in range(ndim))
-        + tuple(f"lb{i}" for i in range(ndim))
-        + (tuple(f"c{i}" for i in range(ndim)) if group.get("cached") else ())
-    )
-
-
-def _psgd_wide_keys(group, param=None):
-    if param is None:
-        return ()
-    ndim = max(param.ndim, 1)
-    return tuple(f"q{i}" for i in range(ndim)) + (tuple(f"c{i}" for i in range(ndim)) if group.get("cached") else ())
-
-
-def _psgd_diag_wide_keys(group):
-    return ("q0",) + (("c0",) if group.get("cached") else ())
+    cached = bool(group.get("cached")) and group.get("geometry", default_geometry) not in _PSGD_DIRECT_P
+    init_fn = (lambda k: None) if init_getter is None else init_getter
+    slots = [StateSlot(f"q{i}", init=init_fn(f"q{i}"), wide=True) for i in range(ndim)]
+    slots.extend(StateSlot(f"lb{i}", init=init_fn(f"lb{i}")) for i in range(ndim))
+    if cached:
+        slots.extend(StateSlot(f"c{i}", init=init_fn(f"c{i}"), wide=True) for i in range(ndim))
+    return tuple(slots)
 
 
 def kronecker(update=kron_update, delayed=False, sqrt=False, default_geometry="eq"):
     """Precondition by the Kronecker product of factors' squares (or factors once when `sqrt=True` or direct P)."""
+    getter = _group_init(lambda p, g, grp, dt: kron_init(p, g, grp, dt, default_geometry=default_geometry))
 
     @transform(
-        kron_keys,
+        lambda group, param=None: _kron_slots(group, param, getter, default_geometry),
         hyper=lambda group: h_kron(group, default_geometry),
         constants=lambda group: _kron_constants(group, default_geometry),
-        init=kron_init,
-        wide=_psgd_wide_keys,
         cost=_kron_cost,
         whole=True,
-        step_dependent=lambda g: g.get("precond_lr_decay", 1.0) < 1.0,
     )
     def transformed(u, leaf, state, cells):
         batch = 1 if leaf.batched else 0
@@ -1423,31 +1616,28 @@ def kronecker(update=kron_update, delayed=False, sqrt=False, default_geometry="e
             update(source, leaf, state, cells, ndim)
         direct = sqrt or cells["direct_p"]
         use_cache = cells["use_cache"] and not direct
-        qs = [_psgd_factor(state[f"c{i}"] if use_cache else state[f"q{i}"], cells["keep_narrow"]) for i in range(ndim)]
+        qs = [_psgd_apply_factor(state[f"c{i}" if use_cache else f"q{i}"], cells["keep_narrow"]) for i in range(ndim)]
         out = _apply_kron_list(u.to(qs[0].dtype), qs, ndim, batch, sqrt=direct, use_cache=use_cache).to(u.dtype)
         if cells["tick"] and delayed:
             update(source, leaf, state, cells, ndim)
-        if cells["adjust_lr"] == "muon" and ndim >= 2:
-            out = out * (math.prod(u.shape[batch + 1 :]) ** -0.5)
+        if cells["adjust_lr"] is not None and ndim >= 2:
+            out = out * _lr_scale(1, math.prod(u.shape[batch + 1 :]), cells["adjust_lr"])
         return out
 
     return transformed
 
 
-def diag_keys(group):
-    return ("q0", "lb0") + (("c0",) if group.get("cached") else ())
-
-
-def diag_init(param, grad, group, dtype):
+def diag_init(param, grad, group, dtype, default_geometry="eq"):
     p_dtype = _psgd_precond_dtype(group, dtype)
+    geo = group.get("geometry", default_geometry)
     scale = kron_scale(grad)
-    if group.get("geometry", "eq") in _PSGD_DIRECT_P:
+    if geo in _PSGD_DIRECT_P:
         scale = scale * scale
     made = {
         "q0": torch.full_like(param, scale, dtype=p_dtype),
         "lb0": torch.zeros((), dtype=torch.float64, device=param.device),
     }
-    if group["cached"]:
+    if group.get("cached") and geo not in _PSGD_DIRECT_P:
         made["c0"] = made["q0"].square()
     return made
 
@@ -1456,58 +1646,73 @@ def kron_update_diag(q, v, h, leaf, state, cells):
     """Unified diagonal Kronecker whitening factor update for all 6 PSGD geometries."""
     geo = cells["geometry"]
     p_dtype = q.dtype
-    scale_dt = torch.float32 if p_dtype is torch.bfloat16 else p_dtype
-    min_normal = torch.finfo(p_dtype).smallest_normal
+    scale_dt = torch.float32 if p_dtype in (torch.bfloat16, torch.float16) else p_dtype
+    work_dt = torch.float32 if p_dtype is torch.float16 else p_dtype
+    min_normal = torch.finfo(work_dt).smallest_normal
+    if work_dt is not p_dtype:
+        q, v, h = q.to(work_dt), v.to(work_dt), h.to(work_dt)
     precond_lr = scalar(cells, "precond_lr", scale_dt)
+
+    def reduce_fn(x):
+        return leaf_max(x, leaf)
+
     if geo == "eq":
-        q_safe = torch.where(q.abs() >= min_normal, q, torch.where(q >= 0, min_normal, -min_normal))
-        t1, t2 = (q * h).square(), (v / q_safe).square()
-        ell = lower_bound(leaf_max(t1 + t2, leaf), state["lb0"], cells["lower_bound_beta"])
-        step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(p_dtype), q)
-        return q - q * (t1 - t2) * step
-    cov = (h * (q if cells["direct_p"] else q.square())).square()
-    ell = lower_bound(leaf_max(cov, leaf) + 1.0, state["lb0"], cells["lower_bound_beta"])
-    step = batch_view((precond_lr / ell.to(scale_dt).clamp_min(min_normal)).to(p_dtype), q)
-    if geo == "quad":
-        gain = 1.0 - (0.5 * step) * (cov - 1.0)
-        return q * (gain * gain)
-    if geo == "quad4p":
-        gain = 1.0 - step * (cov - 1.0)
-        return q * (gain * gain)
-    return q - q * (step * (cov - 1.0))
+        t1, t2 = (q * h).square(), (v / _psgd_safe_q(q, min_normal)).square()
+        return _psgd_diag_step(
+            q, t1, t2, geo, precond_lr, state["lb0"], cells, scale_dt, work_dt, min_normal, reduce_fn
+        ).to(p_dtype)
+    pq = h * (q if cells["direct_p"] else q.square())
+    pq_scale = safe_scale(leaf_max(pq.abs(), leaf).to(scale_dt))
+    pq_s = (pq.to(scale_dt) / batch_view(pq_scale, pq)).to(work_dt)
+    cov_s = pq_s.square()
+    s2 = pq_scale.double().square()
+    plr64 = cells["precond_lr"].to(torch.float64)
+    return _psgd_diag_step_scaled(
+        q, cov_s, 1.0, s2, geo, plr64, state["lb0"], cells, work_dt, min_normal, reduce_fn
+    ).to(p_dtype)
 
 
 def diagonal(update=kron_update_diag, delayed=False, sqrt=False, default_geometry="eq"):
     """One-dimensional case of `kronecker` on a shard."""
+    getter = _group_init(lambda p, g, grp, dt: diag_init(p, g, grp, dt, default_geometry=default_geometry))
+
+    def _diag_slots(group):
+        slots = [StateSlot("q0", init=getter("q0"), wide=True), StateSlot("lb0", init=getter("lb0"))]
+        if group.get("cached") and group.get("geometry", default_geometry) not in _PSGD_DIRECT_P:
+            slots.append(StateSlot("c0", init=getter("c0"), wide=True))
+        return tuple(slots)
 
     def whiten(u, leaf, state, cells):
         q0 = _psgd_factor(state["q0"], cells["keep_narrow"])
-        source = (u if cells["momentum_into_precond_update"] else promote(leaf.grad)).to(q0.dtype)
-        q = update(q0, *probe(source, leaf, cells, sharded=True), leaf, state, cells)
+        p_dtype = q0.dtype
+        work_dt = torch.float32 if p_dtype is torch.float16 else p_dtype
+        source = (u if cells["momentum_into_precond_update"] else promote(leaf.grad)).to(work_dt)
+        q = update(
+            q0.to(work_dt),
+            *probe(source, leaf, cells, sharded=True, rel_dtype=p_dtype),
+            leaf,
+            state,
+            cells,
+        ).to(p_dtype)
         store(state["q0"], q)
-        if "c0" in state:
-            store(state["c0"], q.square())
+        if "c0" in state and not cells["direct_p"]:
+            store(state["c0"], q.to(work_dt).square().to(p_dtype))
 
     @transform(
-        diag_keys,
+        _diag_slots,
         hyper=lambda group: h_kron(group, default_geometry),
         constants=lambda group: _kron_constants(group, default_geometry),
-        init=diag_init,
-        wide=_psgd_diag_wide_keys,
-        step_dependent=lambda g: g.get("precond_lr_decay", 1.0) < 1.0,
     )
     def transformed(u, leaf, state, cells):
         keep_narrow = cells["keep_narrow"]
         if cells["tick"] and not delayed:
             whiten(u, leaf, state, cells)
         if sqrt or cells["direct_p"]:
-            factor = _psgd_factor(state["q0"], keep_narrow)
+            factor = _psgd_apply_factor(state["q0"], keep_narrow)
+        elif cells["use_cache"]:
+            factor = _psgd_apply_factor(state["c0"], keep_narrow)
         else:
-            factor = (
-                _psgd_factor(state["c0"], keep_narrow)
-                if cells["use_cache"]
-                else _psgd_factor(state["q0"], keep_narrow).square()
-            )
+            factor = _psgd_apply_factor(state["q0"], keep_narrow).square()
         out = (u.to(factor.dtype) * factor).to(u.dtype)
         if cells["tick"] and delayed:
             whiten(u, leaf, state, cells)
@@ -1534,7 +1739,7 @@ class PSGDBase(Matrix):
         group.setdefault("balance_tick", True)
 
     def advance(self, group):
-        prob = max(group["min_prob"], group["max_prob"] * group["decay"] ** max(group["step"] - group["flat_start"], 0))
+        prob = _annealed_value(group["max_prob"], group["min_prob"], group["decay"], group["step"], group["flat_start"])
         before = group.get("cumulative_prob", 0.0)
         group["cumulative_prob"] = before + prob
         group["tick"] = int(group["cumulative_prob"]) > int(before)
@@ -1549,47 +1754,87 @@ class PSGDBase(Matrix):
 
 
 class PSGDKron(PSGDBase):
-    """PSGDKron (arXiv:1512.04202, kron_torch lineage): an EMA of the gradient preconditioned by a
-    Kronecker-factored whitening preconditioner, factors triangular up to `max_size_triangular` and
-    diagonal beyond, updated with the annealed probability schedule, clipped by `trust_region_clip`."""
+    """Unified Kronecker-whitening PSGD (eq, q0.5eq1.5/PRO, qeq, quad, quad4p, pro4p) supporting
+    standard EMA (`momentum='ema'`) and online-debiased Nesterov EMA (`momentum='online_ema'`),
+    `max_skew` + `max_size_triangular` factor selection, `precond_dtype`, subspace spectral-norm
+    bounds, relative damping, annealed `precond_lr`, and `adjust_lr='inv_sqrt_in'` scaling."""
 
     default_geometry = "eq"
     sqrt = False
+    default_momentum: Literal["ema", "online_ema"] = "ema"
 
     def __init__(
         self,
         params: Any,
         lr: float = 0.001,
-        betas: tuple[float, float] = (0.9, 0.999),
+        beta: float | None = None,
+        betas: tuple[float, float] | None = None,
         weight_decay: float = 0.0,
+        momentum: Literal["ema", "online_ema"] | None = None,
+        nesterov: bool = False,
         geometry: str | None = None,
         max_size_triangular: int | float = 2048,
         min_ndim_triangular: int = 2,
+        max_skew: float | None = None,
         memory_save_mode: str | None = None,
         momentum_into_precond_update: bool = True,
         delayed: bool = False,
         cached: bool = False,
         exp_avg_input: bool = True,
+        precond_dtype: torch.dtype | str | None = None,
         lower_bound_beta: float = 0.9,
         dampening: float = 1e-9,
+        relative_damping: float | None = _F32_EPS,
+        subspace_dim: int | None = 0,
         precond_update_power_iterations: int = 2,
         precond_lr: float = 0.1,
+        precond_lr_min: float | None = None,
+        precond_lr_decay: float = 1.0,
+        procrustes_max_step: float | None = None,
+        procrustes_steps: int | None = None,
+        balance_every: int = 1,
         max_prob: float = 1.0,
         min_prob: float = 0.03,
         decay: float = 0.999,
         flat_start: int = 1000,
+        adjust_lr: Literal["inv_sqrt_in"] | None = None,
         update_clipping: str | Callable[..., Any] | None = "trust_region_clip",
         **options: Any,
     ) -> None:
+        if beta is not None and betas is not None:
+            raise ValueError("pass either beta or betas, not both")
+        momentum = self.default_momentum if momentum is None else momentum
+        if momentum not in ("ema", "online_ema"):
+            raise ValueError(f"invalid momentum={momentum!r}; expected 'ema' or 'online_ema'")
         geometry = self.default_geometry if geometry is None else geometry
+        if geometry not in _PSGD_GEOMETRIES:
+            raise ValueError(f"invalid PSGD geometry={geometry!r}; expected one of {_PSGD_GEOMETRIES}")
+        _check_memory_save_mode(memory_save_mode)
+        _resolve_procrustes_steps(geometry, procrustes_steps)
+        _check_lr_scale(adjust_lr, (None, "inv_sqrt_in"))
+        precond_dtype = _normalize_precond_dtype(precond_dtype)
         if self.sqrt or geometry in _PSGD_DIRECT_P:
             cached = False
-        super().__init__(params, arguments(locals(), "update_clipping"), update_clipping=update_clipping, **options)
+        defaults = arguments(locals(), "update_clipping", "beta", "betas")
+        if betas is not None:
+            b_tuple = tuple(betas)
+            if len(b_tuple) != 2:
+                raise ValueError(f"invalid betas={betas!r}; expected a 2-tuple")
+            defaults["betas"] = b_tuple
+        else:
+            defaults["beta"] = 0.9 if beta is None else beta
+        super().__init__(params, defaults, update_clipping=update_clipping, **options)
 
     def bodies(self, defaults):
-        head = (exp_avg,) if defaults["exp_avg_input"] else ()
-        delayed = defaults["delayed"]
-        geo = defaults["geometry"]
+        if defaults["exp_avg_input"]:
+            head = (
+                online_ema(defaults["nesterov"])
+                if defaults["momentum"] == "online_ema"
+                else (nesterov_ema if defaults["nesterov"] else exp_avg),
+            )
+        else:
+            head = ()
+        delayed, geo = defaults["delayed"], defaults["geometry"]
         return {
             "matrix": head + (kronecker(kron_update, delayed, sqrt=self.sqrt, default_geometry=geo),),
             "vector": head + (diagonal(kron_update_diag, delayed, sqrt=self.sqrt, default_geometry=geo),),
@@ -1597,7 +1842,7 @@ class PSGDKron(PSGDBase):
 
 
 class PSGDPRO(PSGDKron):
-    """PSGDPRO: PSGD Kron with the Q0.5EQ1.5 (PRO) factor update."""
+    """PSGDPRO: PSGDKron preset with the Q0.5EQ1.5 (PRO) factor update."""
 
     default_geometry = "q0.5eq1.5"
 
@@ -1608,76 +1853,40 @@ class QSGD(PSGDPRO):
     sqrt = True
 
 
-class PSGDNS4(PSGDBase):
-    """Modern stochastic NS4 Kronecker-whitening PSGD (lixilinx/psgd_torch): supports `geometry` in
-    ('eq', 'q0.5eq1.5', 'qeq', 'quad', 'quad4p', 'pro4p'), `max_skew` factor selection, optional bf16
-    preconditioner GEMMs, online Nesterov momentum, subspace spectral-norm bounds, relative damping,
-    annealed `precond_lr`, per-leaf amplitude clipping, and optional Muon-matched `1/sqrt(fan_in)` scaling."""
+_NS4_DEFAULTS: dict[str, Any] = {
+    "lr": 7e-4,
+    "beta": 0.95,
+    "weight_decay": 0.3,
+    "momentum": "online_ema",
+    "nesterov": True,
+    "max_skew": 1.0,
+    "relative_damping": None,
+    "subspace_dim": None,
+    "precond_lr": 0.5,
+    "precond_lr_min": 0.1,
+    "precond_lr_decay": 0.999,
+    "balance_every": 100,
+    "min_prob": 0.05,
+    "update_clipping": amp_clip(1.0, 2.5),
+}
+
+
+class PSGDNS4(PSGDKron):
+    """PSGDKron preset matching lixilinx/psgd_torch NS4 defaults (online Nesterov EMA, `max_skew=1.0`,
+    finite `max_size_triangular=2048`, auto relative damping/subspace dim, annealed `precond_lr`,
+    and `amp_clip(1.0, 2.5)`)."""
 
     default_geometry = "q0.5eq1.5"
 
-    def __init__(
-        self,
-        params: Any,
-        lr: float = 7e-4,
-        beta: float = 0.95,
-        weight_decay: float = 0.3,
-        geometry: str | None = None,
-        max_size_triangular: int | float = float("inf"),
-        min_ndim_triangular: int = 2,
-        max_skew: float = 1.0,
-        memory_save_mode: str | None = None,
-        momentum_into_precond_update: bool = True,
-        nesterov: bool = True,
-        cached: bool = False,
-        exp_avg_input: bool = True,
-        precond_dtype: torch.dtype | str | None = None,
-        lower_bound_beta: float = 0.9,
-        dampening: float = 1e-9,
-        relative_damping: float | None = None,
-        subspace_dim: int | None = None,
-        precond_update_power_iterations: int = 2,
-        precond_lr: float = 0.5,
-        precond_lr_min: float = 0.1,
-        precond_lr_decay: float = 0.999,
-        procrustes_max_step: float = 0.125,
-        procrustes_steps: int = 2,
-        balance_every: int = 100,
-        max_prob: float = 1.0,
-        min_prob: float = 0.05,
-        decay: float = 0.999,
-        flat_start: int = 1000,
-        grad_clip_max_amps: tuple[float, float] | None = (1.0, 2.5),
-        adjust_lr: str | None = None,
-        update_clipping: str | Callable[..., Any] | None = "default",
-        **options: Any,
-    ) -> None:
-        geometry = self.default_geometry if geometry is None else geometry
-        if geometry not in _PSGD_GEOMETRIES:
-            raise ValueError(f"invalid PSGD geometry={geometry!r}; expected one of {_PSGD_GEOMETRIES}")
-        if geometry in _PSGD_DIRECT_P:
-            cached = False
-        precond_dtype = _normalize_precond_dtype(precond_dtype)
-        if update_clipping == "default":
-            update_clipping = amp_clip(*grad_clip_max_amps) if grad_clip_max_amps is not None else None
-        super().__init__(
-            params,
-            arguments(locals(), "update_clipping", "grad_clip_max_amps"),
-            update_clipping=update_clipping,
-            **options,
-        )
-
-    def bodies(self, defaults):
-        head = (online_ema(defaults["nesterov"]),) if defaults["exp_avg_input"] else ()
-        geo = defaults["geometry"]
-        return {
-            "matrix": head + (kronecker(kron_update, default_geometry=geo),),
-            "vector": head + (diagonal(kron_update_diag, default_geometry=geo),),
-        }
+    def __init__(self, params: Any, **kwargs: Any) -> None:
+        merged = {**_NS4_DEFAULTS, **kwargs}
+        if merged.get("betas") is not None:
+            merged.pop("beta", None)
+        super().__init__(params, **merged)
 
 
 class PSGDQuad(PSGDNS4):
-    """PSGDNS4 with the symmetric SPD quadratic factor update (`geometry='quad'`, no Procrustes or solve)."""
+    """PSGDNS4 with the symmetric SPD quadratic factor update (`geometry='quad'`)."""
 
     default_geometry = "quad"
 
@@ -1685,16 +1894,29 @@ class PSGDQuad(PSGDNS4):
 # ---- PSGD LRA (one low-rank plus diagonal preconditioner per leaf)
 
 
+def _lra_rank(group):
+    if group.get("rank") is not None:
+        return group["rank"]
+    if "_lra_rank" in group:
+        return group["_lra_rank"]
+    return max(1, round(math.log2(max(1, sum(p.numel() for p in group["params"])))))
+
+
 def lra_init(param, grad, group, dtype):
     numel = grad.numel()
-    rank = group["rank"]
+    rank = _lra_rank(group)
     if grad.is_meta:
         return {
             "U": torch.empty(numel, rank, dtype=dtype, device=grad.device),
             "V": torch.empty(numel, rank, dtype=dtype, device=grad.device),
             "d": torch.empty(numel, dtype=dtype, device=grad.device),
         }
-    scale = (max(group["param_count"], 1) * (rank + 10)) ** -0.5
+    pc = group.get("param_count")
+    if pc is None:
+        pc = group.get("_lra_param_count")
+    if pc is None:
+        pc = sum(p.numel() for p in group["params"])
+    scale = (max(pc, 1) * (rank + 10)) ** -0.5
     return {
         "U": hash_normal(torch.empty(numel, rank, dtype=dtype, device=grad.device), torch.tensor(1, device=grad.device))
         * scale,
@@ -1704,65 +1926,93 @@ def lra_init(param, grad, group, dtype):
     }
 
 
+def _lra_mv(mat, vec, batched):
+    return torch.bmm(mat, vec.unsqueeze(-1)).squeeze(-1) if batched else mat @ vec
+
+
 def lra_precondition(U, V, d, g):
     dg = d * g
-    new = dg + U @ (V.T @ dg)
-    return d * (new + V @ (U.T @ new))
+    batched = dg.ndim == 2
+    new = dg + _lra_mv(U, _lra_mv(V.mT, dg, batched), batched)
+    return d * (new + _lra_mv(V, _lra_mv(U.mT, new, batched), batched))
 
 
 def lra_update(g, leaf, state, cells, precond_u):
     """One low-rank plus diagonal PSGD update step; `d` moves by the step it stores."""
     dtype = g.dtype
+    batched = leaf.batched
     eps_val = scalar(cells, "eps", dtype)
     U, V, d = promote(state["U"]), promote(state["V"]), promote(state["d"])
-    u_sq, v_sq = U.square().sum(), V.square().sum()
+    u_sq = U.double().square().sum(dim=(-2, -1))
+    v_sq = V.double().square().sum(dim=(-2, -1))
     valid_uv = (u_sq > 0) & (v_sq > 0) & torch.isfinite(u_sq) & torch.isfinite(v_sq)
+    safe_u_sq = torch.where(valid_uv, u_sq, torch.ones_like(u_sq))
     safe_v_sq = torch.where(valid_uv, v_sq, torch.ones_like(v_sq))
-    raw_balance = (torch.where(valid_uv, u_sq, torch.ones_like(u_sq)) / safe_v_sq) ** 0.25
+    raw_balance = (0.25 * (safe_u_sq.log() - safe_v_sq.log())).exp().to(dtype)
     balance = torch.where(
-        valid_uv & torch.isfinite(raw_balance) & (raw_balance > 1e-6), raw_balance, torch.ones_like(raw_balance)
+        valid_uv & torch.isfinite(raw_balance) & (raw_balance > 0), raw_balance, torch.ones_like(raw_balance)
     )
-    U, V = U / balance, V * balance
+    bal_uv = batch_view(balance, U)
+    U, V = U / bal_uv, V * bal_uv
     v, h = probe(g, leaf, cells)
     dh = d * h
-    qh = dh + U @ (V.T @ dh)
-    ph = qh + V @ (U.T @ qh)
-    rank = U.shape[1]
-    ipvtu = torch.eye(rank, dtype=dtype, device=g.device) + V.T @ U
+    qh = dh + _lra_mv(U, _lra_mv(V.mT, dh, batched), batched)
+    ph = qh + _lra_mv(V, _lra_mv(U.mT, qh, batched), batched)
+    rank = U.shape[-1]
+    eye = torch.eye(rank, dtype=dtype, device=g.device)
+    ipvtu = (eye.unsqueeze(0) + torch.bmm(V.mT, U)) if batched else (eye + V.mT @ U)
     lu, pivots = torch.linalg.lu_factor(ipvtu)
     d_safe = torch.where(d.abs() >= eps_val, d, torch.where(d >= 0, eps_val, -eps_val))
     invqtv = v / d_safe
-    invqtv = invqtv - V @ torch.linalg.lu_solve(lu, pivots, (U.T @ invqtv).view(-1, 1), adjoint=True).flatten()
-    invpv = U @ torch.linalg.lu_solve(lu, pivots, (V.T @ invqtv).view(-1, 1)).flatten()
+    invqtv = invqtv - _lra_mv(
+        V,
+        torch.linalg.lu_solve(lu, pivots, _lra_mv(U.mT, invqtv, batched).unsqueeze(-1), adjoint=True).squeeze(-1),
+        batched,
+    )
+    invpv = _lra_mv(
+        U, torch.linalg.lu_solve(lu, pivots, _lra_mv(V.mT, invqtv, batched).unsqueeze(-1)).squeeze(-1), batched
+    )
     inverse = invqtv - invpv
     nabla = d.square() * ph * h - v * inverse
     a0, a1, b0, b1 = d * ph, v, inverse / d_safe, h
     # Max-scaled hypot in compute dtype so extreme finite gradients (e.g. 1e20) stay finite without fp64 vectors.
-    sa = safe_scale(torch.maximum(a0.abs().amax(), a1.abs().amax()))
-    sb = safe_scale(torch.maximum(b0.abs().amax(), b1.abs().amax()))
+    sa = safe_scale(torch.maximum(a0.abs().amax(dim=-1, keepdim=True), a1.abs().amax(dim=-1, keepdim=True)))
+    sb = safe_scale(torch.maximum(b0.abs().amax(dim=-1, keepdim=True), b1.abs().amax(dim=-1, keepdim=True)))
     da = torch.hypot(a0 / sa, a1 / sa)
     db = torch.hypot(b0 / sb, b1 / sb)
-    denom_d = ((da * db).amax().double() * sa.double() * sb.double()).clamp_min(cells["eps"])
+    denom_d = ((da * db).amax(dim=-1, keepdim=True).double() * sa.double() * sb.double()).clamp_min(cells["eps"])
     step = (cells["precond_lr"] / denom_d).to(dtype)
     store(state["d"], d - step * nabla)
     a, b = qh, invqtv
     factor = V if precond_u else U
-    atv, btv = factor.T @ a, factor.T @ b
-    atvvt, btvvt = factor @ atv, factor @ btv
-    precond_step = scalar(cells, "precond_lr", dtype) / (
-        _scaled_norm(a) * _scaled_norm(atvvt) + _scaled_norm(b) * _scaled_norm(btvvt)
-    ).clamp_min(eps_val)
+    atv, btv = _lra_mv(factor.mT, a, batched), _lra_mv(factor.mT, b, batched)
+    atvvt, btvvt = _lra_mv(factor, atv, batched), _lra_mv(factor, btv, batched)
+    denom_uv = (
+        _scaled_norm(a, dim=-1, keepdim=True).double() * _scaled_norm(atvvt, dim=-1, keepdim=True).double()
+        + _scaled_norm(b, dim=-1, keepdim=True).double() * _scaled_norm(btvvt, dim=-1, keepdim=True).double()
+    ).clamp_min(cells["eps"])
+    precond_step = (cells["precond_lr"] / denom_uv).to(dtype).unsqueeze(-1)
     if precond_u:
-        a, b = a[:, None] * (atv @ ipvtu)[None, :], b[:, None] * (btv @ ipvtu)[None, :]
-        store(state["U"], U + precond_step * (b - a))
+        atv_i = torch.bmm(atv.unsqueeze(1), ipvtu).squeeze(1) if batched else (atv @ ipvtu)
+        btv_i = torch.bmm(btv.unsqueeze(1), ipvtu).squeeze(1) if batched else (btv @ ipvtu)
+        a_upd = a.unsqueeze(-1) * atv_i.unsqueeze(-2)
+        b_upd = b.unsqueeze(-1) * btv_i.unsqueeze(-2)
+        store(state["U"], U + precond_step * (b_upd - a_upd))
     else:
-        a, b = (a + V @ atv)[:, None] * atv[None, :], (b + V @ btv)[:, None] * btv[None, :]
-        store(state["V"], V + precond_step * (b - a))
+        v_atv = _lra_mv(V, atv, batched)
+        v_btv = _lra_mv(V, btv, batched)
+        a_upd = (a + v_atv).unsqueeze(-1) * atv.unsqueeze(-2)
+        b_upd = (b + v_btv).unsqueeze(-1) * btv.unsqueeze(-2)
+        store(state["V"], V + precond_step * (b_upd - a_upd))
     store(state["V" if precond_u else "U"], V if precond_u else U)
 
 
 def _lra_cost(param, group):
-    r = group["rank"] if group.get("rank") is not None else max(1, round(math.log2(max(param.numel(), 1))))
+    r = (
+        PSGDLRA.rank_of(group)
+        if "params" in group
+        else (group["rank"] if group.get("rank") is not None else max(1, round(math.log2(max(param.numel(), 1)))))
+    )
     return param.numel() * max(r, 1)
 
 
@@ -1788,21 +2038,20 @@ def _lra_constants(group):
     }
 
 
+@transform(hyper=_h_lra)
+def _lra_scalar(u, leaf, state, cells):
+    return u
+
+
 def psgd_lra(delayed):
-    @transform(
-        "U",
-        "V",
-        "d",
-        hyper=_h_lra,
-        constants=_lra_constants,
-        init=lra_init,
-        cost=_lra_cost,
-        whole=True,
-        batchable=False,
-    )
+    getter = _group_init(lra_init)
+    slots = tuple(StateSlot(k, init=getter(k), wide=True) for k in ("U", "V", "d"))
+
+    @transform(slots, hyper=_h_lra, constants=_lra_constants, cost=_lra_cost, whole=True)
     def transformed(u, leaf, state, cells):
-        g = u.flatten()
-        source = g if cells["momentum_into_precond_update"] else promote(leaf.grad).flatten()
+        flat_dim = 1 if leaf.batched else 0
+        g = u.flatten(flat_dim)
+        source = g if cells["momentum_into_precond_update"] else promote(leaf.grad).flatten(flat_dim)
         if cells["tick"] and not delayed:
             lra_update(source, leaf, state, cells, cells["precond_u"])
         out = lra_precondition(promote(state["U"]), promote(state["V"]), promote(state["d"]), g)
@@ -1815,7 +2064,8 @@ def psgd_lra(delayed):
 
 class PSGDLRA(PSGDBase):
     """PSGDLRA: one low-rank plus diagonal preconditioner per leaf, rank log2 of the group's parameter
-    count unless given (fixed at the group's first step), factors U and V updated in turn."""
+    count unless given (fixed at the group's first step), factors U and V updated in turn; 0-D scalars
+    bypass `lu_factor`."""
 
     def __init__(
         self,
@@ -1842,8 +2092,8 @@ class PSGDLRA(PSGDBase):
         super().__init__(params, defaults, update_clipping=update_clipping, **options)
 
     def bodies(self, defaults):
-        chain = ((exp_avg,) if defaults["exp_avg_input"] else ()) + (psgd_lra(defaults["delayed"]),)
-        return {"matrix": chain, "vector": chain}
+        head = (exp_avg,) if defaults["exp_avg_input"] else ()
+        return {"matrix": head + (psgd_lra(defaults["delayed"]),), "vector": head + (_lra_scalar,)}
 
     @staticmethod
     def rank_of(group):
@@ -1854,16 +2104,16 @@ class PSGDLRA(PSGDBase):
         )
 
     def route(self, param, group):
-        return "matrix"
+        return "matrix" if param.ndim >= 1 else "vector"
 
     def prepare(self, group):
         super().prepare(group)
         group.setdefault("precond_step", -1)
         group.setdefault("precond_u", False)
         if group.get("param_count") is None:
-            group["param_count"] = sum(p.numel() for p in group["params"])
+            group.setdefault("_lra_param_count", sum(p.numel() for p in group["params"]))
         if group.get("rank") is None:
-            group["rank"] = self.rank_of(group)
+            group.setdefault("_lra_rank", self.rank_of(group))
 
     def advance(self, group):
         super().advance(group)
@@ -1877,7 +2127,7 @@ class PSGDLRA(PSGDBase):
 
 
 def _lather_frame_init(param, grad, group, dtype):
-    made = kron_init(param, grad, group, dtype)
+    made = kron_init(param, grad, group, dtype, default_geometry="eq")
     ndim = max(param.ndim, 1)
     for i in range(ndim):
         q = made.get(f"q{i}")
@@ -1894,7 +2144,7 @@ def lather_project(x, state, ndim, back, batch=0):
     return x
 
 
-def lather_rotate(state, ndim, floor, transport=(), batch=0):
+def lather_rotate(state, ndim, floor, transport=(), batch=0, keep_narrow=False):
     """One lifted QR power iteration on Q^T Q per factor (reusing `refine`), transporting inner
     state declared in `transport` (`"linear"` linearly and `"rms"` via squared overlaps)."""
     items = tuple(transport.items()) if isinstance(transport, dict) else tuple(transport)
@@ -1902,24 +2152,16 @@ def lather_rotate(state, ndim, floor, transport=(), batch=0):
         old = state.get(f"b{i}")
         if old is None:
             continue
-        q, old = promote(state[f"q{i}"]), promote(old)
-        new = refine(_gram_right(q), old, floor.to(old.dtype))
-        _transport_axis(state, i, old.mT @ new, items, heavy=True, batch=batch)
+        q, old = _psgd_apply_factor(state[f"q{i}"], keep_narrow), promote(old)
+        new = refine(_gram_right(q).to(old.dtype), old, floor.to(old.dtype))
+        _transport_axis(state, i, old.mT @ new, items, transport_rms=True, batch=batch)
         store(state[f"b{i}"], new)
 
 
 def lather(inner=adam):
-    def step_fn(u, leaf, state, cells, inner_fn):
+    def step_fn(u, leaf, state, cells, inner_fn, inner_state, transport):
         batch = 1 if leaf.batched else 0
         ndim = u.ndim - batch
-        transport = cells["_lather_transport"]
-        ndim_keys = (
-            {f"q{i}" for i in range(ndim)}
-            | {f"lb{i}" for i in range(ndim)}
-            | {f"c{i}" for i in range(ndim)}
-            | {f"b{i}" for i in range(ndim)}
-        )
-        inner_state = {k: v for k, v in state.items() if k not in ndim_keys}
         projected = lather_project(u, state, ndim, back=False, batch=batch)
         update = inner_fn(
             projected,
@@ -1930,7 +2172,8 @@ def lather(inner=adam):
         update = lather_project(update, state, ndim, back=True, batch=batch)
         if cells["tick"]:
             if cells["momentum_into_precond_update"]:
-                linear_key = next((k for k, kind in transport if kind == "linear" and k in state), None)
+                linear_keys = [k for k, kind in transport if kind == "linear" and k in state]
+                linear_key = "exp_avg" if "exp_avg" in linear_keys else (linear_keys[0] if linear_keys else None)
                 source = (
                     lather_project(promote(state[linear_key]), state, ndim, back=True, batch=batch)
                     if linear_key is not None
@@ -1939,23 +2182,28 @@ def lather(inner=adam):
             else:
                 source = promote(leaf.grad)
             kron_update(source, leaf, state, cells, ndim)
-            lather_rotate(state, ndim, scalar(cells, "eps", u.dtype), transport=transport, batch=batch)
+            lather_rotate(
+                state,
+                ndim,
+                scalar(cells, "eps", u.dtype),
+                transport=transport,
+                batch=batch,
+                keep_narrow=cells["keep_narrow"],
+            )
         return update
 
     return _framed(
         inner,
-        frame_keys=lambda g, p=None: (
-            kron_keys(g, p) + tuple(f"b{i}" for i in range(max(p.ndim, 1) if p is not None else 0))
+        frame_slots=lambda g, p=None: (
+            _kron_slots(g, p, default_geometry="eq")
+            + tuple(StateSlot(f"b{i}", wide=True) for i in range(max(p.ndim, 1) if p is not None else 0))
         ),
-        frame_wide=lambda g, p=None: (
-            _psgd_wide_keys(g, p) + tuple(f"b{i}" for i in range(max(p.ndim, 1) if p is not None else 0))
-        ),
+        frame_key_names=lambda ndim: frozenset(f"{prefix}{i}" for i in range(ndim) for prefix in ("q", "lb", "c", "b")),
         frame_hyper=lambda g: {**h_kron(g), "eps": eps(g)},
         frame_constants=_kron_constants,
         frame_init=_lather_frame_init,
         step_fn=step_fn,
         cost=_kron_cost,
-        transport_const="_lather_transport",
     )
 
 
@@ -1963,15 +2211,17 @@ def seeded(inner=adam):
     """Wrap an elementwise transform so its first step only seeds (matching LATHER's 1-D leaves)."""
 
     @transform(
-        lambda group, param=None: keys_of(inner, group, param),
+        lambda group, param=None: resolve_slots(inner, group, param),
         hyper=lambda group: inner.hyper(group),
         constants=lambda group: constants_of(inner, group),
-        init=inner.init,
-        wide=lambda group, param=None: tuple(wide_of(inner, group, param)),
-        transport=lambda group: transport_of(inner, group),
+        stage=getattr(inner, "stage", "direction"),
+        whole=bool(getattr(inner, "whole", False)),
         seeds=True,
-        step_dependent=lambda g: is_step_dependent(inner, g),
+        reads_param=lambda g: reads_param_of(inner, g),
         reads=lambda group: reads_of(inner, group),
+        cost=getattr(inner, "cost", None),
+        tags=tuple(getattr(inner, "tags", ())),
+        wd_commit=getattr(inner, "wd_commit", "none"),
     )
     def wrapped(u, leaf, state, cells):
         return inner(u, leaf._replace(clock=leaf.clock - 1), state, cells)
@@ -2000,8 +2250,11 @@ class LATHER(PSGDBase):
         min_ndim_triangular: int = 2,
         memory_save_mode: str | None = None,
         momentum_into_precond_update: bool = True,
+        precond_dtype: torch.dtype | str | None = None,
         lower_bound_beta: float = 0.9,
         dampening: float = 1e-9,
+        relative_damping: float | None = _F32_EPS,
+        subspace_dim: int | None = 0,
         precond_update_power_iterations: int = 2,
         precond_lr: float = 0.1,
         max_prob: float = 1.0,
@@ -2014,6 +2267,7 @@ class LATHER(PSGDBase):
     ) -> None:
         defaults = arguments(locals(), "update_clipping", "inner")
         defaults["cached"] = False
+        defaults["precond_dtype"] = _normalize_precond_dtype(precond_dtype)
         self._inner = self.inner if inner is None else inner
         super().__init__(params, defaults, update_clipping=update_clipping, **options)
 
@@ -2054,12 +2308,11 @@ def _householder_reflect(x, v_unit, u0, inv_u_sq):
 
 
 def suds(inner=adam):
-    def step_fn(u, leaf, state, cells, inner_fn):
+    def step_fn(u, leaf, state, cells, inner_fn, inner_state, transport):
         g = u.flatten(1) if leaf.batched else u.flatten()
         v = promote(state["fisher"])
         v_unit, u0, inv_u_sq = _householder_prep(v)
         rotated = _householder_reflect(g, v_unit, u0, inv_u_sq)
-        inner_state = {key: state[key] for key in state if key != "fisher"}
         update = inner_fn(
             rotated,
             leaf._replace(grad=rotated, clock=leaf.clock - 1, stats=_EMPTY_STATS),
@@ -2085,8 +2338,7 @@ def suds(inner=adam):
 
     return _framed(
         inner,
-        frame_keys=("fisher",),
-        frame_wide=(),
+        frame_slots=(StateSlot("fisher", wide=True),),
         frame_hyper=lambda g: {"precond_lr": checked("precond_lr", g["precond_lr"])},
         frame_constants=lambda g: {},
         frame_init=_suds_frame_init,
@@ -2126,7 +2378,7 @@ class SUDSAdamW(Matrix):
 # ---- Polar directions after a momentum: AdaMuon, NorMuon, PolarGrad and Aurora
 
 
-@transform("rms", hyper=h_beta2, transport={"rms": "rms"}, step_dependent=_is_palm, whole=True)
+@transform((StateSlot("rms", wide=True, transport="rms"),), hyper=h_beta2, tags=("palm",), whole=True)
 def adamuon(u, leaf, state, cells):
     """AdaMuon (arXiv:2507.11005) after the momentum: the Newton-Schulz factor of the momentum's sign,
     divided by a raw EMA of its own square at beta2, rescaled to RMS 0.2."""
@@ -2141,24 +2393,29 @@ def adamuon(u, leaf, state, cells):
     return (out * (0.2 * leaf_numel**0.5 / _scaled_norm(out, dim=(-2, -1), keepdim=True).clamp_min(eps_val))).view_as(u)
 
 
-def _row_init(param, grad, group, dtype):
-    return {"row_ms": param.new_zeros((param.shape[0], 1), dtype=dtype)}
+def _row_ms_init(param, grad, group, dtype):
+    return torch.zeros((param.shape[0], 1), dtype=dtype, device=param.device)
 
 
-@transform("row_ms", hyper=h_beta2, init=_row_init, wide=("row_ms",), step_dependent=_is_palm, whole=True)
+def _row_ms_normalize(ortho, v_sel, omb2, eps_val, *, add_eps=False):
+    v_next = v_sel.lerp(ortho.square().mean(dim=-1, keepdim=True), omb2)
+    o_norm = _scaled_norm(ortho, dim=(-2, -1), keepdim=True)
+    denom = (v_next.sqrt() + eps_val) if add_eps else v_next.sqrt().clamp_min(eps_val)
+    out = ortho / denom
+    out_norm = _scaled_norm(out, dim=(-2, -1), keepdim=True).clamp_min(eps_val)
+    return out * (o_norm / out_norm), v_next
+
+
+@transform((StateSlot("row_ms", init=_row_ms_init, wide=True),), hyper=h_beta2, tags=("palm",), whole=True)
 def normuon(u, leaf, state, cells):
     """NorMuon after the momentum: the Newton-Schulz factor divided by a raw EMA of its own row mean
     square, then rescaled to the factor's norm and by sqrt(max(1, rows / cols))."""
     dtype = u.dtype
     flat_dim = 2 if leaf.batched else 1
     o = newton_schulz(u.flatten(flat_dim), dtype=_ns_dtype(leaf, u))
-    eps_val = scalar(cells, "eps", dtype)
-    ms = promote(state["row_ms"]).lerp(o.square().mean(-1, keepdim=True), scalar(cells, "omb2", dtype))
+    out, ms = _row_ms_normalize(o, promote(state["row_ms"]), scalar(cells, "omb2", dtype), scalar(cells, "eps", dtype))
     store(state["row_ms"], ms)
-    out = o / ms.sqrt().clamp_min(eps_val)
-    o_norm = _scaled_norm(o, dim=(-2, -1), keepdim=True)
-    out_norm = _scaled_norm(out, dim=(-2, -1), keepdim=True).clamp_min(eps_val)
-    return (out * (o_norm / out_norm) * max(1.0, o.shape[-2] / o.shape[-1]) ** 0.5).view_as(u)
+    return (out * _lr_scale(o.shape[-2], o.shape[-1], "muon_aspect")).view_as(u)
 
 
 @transform(whole=True)
@@ -2204,7 +2461,7 @@ def aurora(u, leaf, state, cells):
             if k < rounds - 1:
                 row_sq = out.square().sum(-1, keepdim=True).clamp_min(eps_val * eps_val)
                 scale = scale * (target / row_sq).pow(b_val)
-    return (out * max(1.0, rows / cols) ** 0.5).view_as(u)
+    return (out * _lr_scale(rows, cols, "muon_aspect")).view_as(u)
 
 
 # ---- Parameters kept on a manifold: Oblique, SpEL, row/spectral constraints, and Mano
@@ -2216,39 +2473,40 @@ def _row_norm(x, flat_dim=1):
 
 def _row_norm_init(param, grad, group, dtype):
     if param.ndim < 2:
-        return {"init_row_norm": None}
+        return None
     if param.is_meta:
-        return {"init_row_norm": torch.empty((param.shape[0], 1), dtype=dtype, device=param.device)}
+        return torch.empty((param.shape[0], 1), dtype=dtype, device=param.device)
     if isinstance(param, DTensor):
-        raw_p = local(param).detach()
-        local_sq = (
-            raw_p.flatten(1).to(torch.float64).square().sum(dim=-1, keepdim=True)
-            if raw_p.shape[0] and raw_p.numel()
-            else raw_p.new_zeros((raw_p.shape[0], 1), dtype=torch.float64)
+        lay = layout(param)
+        leaf_ref = Leaf(
+            param,
+            grad,
+            None,
+            None,
+            lay.shard_groups,
+            param.numel(),
+            0,
+            False,
+            _EMPTY_STATS,
+            lay.dim0_groups,
+            tuple(param.shape),
         )
-        partial_pl = [
-            pl if (is_shard(pl) and pl.dim == 0) else (Partial("sum") if is_shard(pl) else pl)
-            for pl in param.placements
-        ]
+        raw_p = local(param).detach().to(dtype)
+        rn = leaf_row_norm(raw_p.flatten(1), leaf_ref) if param.numel() else raw_p.new_zeros((raw_p.shape[0], 1))
         target_pl = [pl if (is_shard(pl) and pl.dim == 0) else Replicate() for pl in param.placements]
-        sq_dt = DTensor.from_local(
-            local_sq, param.device_mesh, partial_pl, run_check=False, shape=(param.shape[0], 1), stride=(1, 1)
+        return DTensor.from_local(
+            rn, param.device_mesh, target_pl, run_check=False, shape=(param.shape[0], 1), stride=(1, 1)
         )
-        if partial_pl != target_pl:
-            sq_dt = sq_dt.redistribute(param.device_mesh, target_pl)
-        return {"init_row_norm": sq_dt.sqrt().to(dtype)}
     p = param.detach().to(dtype)
-    return {"init_row_norm": _row_norm(p, flat_dim=1) if p.numel() else p.new_zeros((p.shape[0], 1))}
+    return _row_norm(p, flat_dim=1) if p.numel() else p.new_zeros((p.shape[0], 1))
 
 
 def _row_constraint(name, radius, eps_in, *, ball):
     eps_f = checked("eps", eps_in, low=0.0, low_open=True)
     cap_f = None if radius is None else checked("max_norm" if ball else "radius", radius)
-    keys = ("init_row_norm",) if cap_f is None else ()
-    init = _row_norm_init if cap_f is None else None
-    wide_keys = ("init_row_norm",) if cap_f is None else ()
+    slots = (StateSlot("init_row_norm", init=_row_norm_init, wide=True),) if cap_f is None else ()
 
-    @transform(*keys, init=init, wide=wide_keys, retract=True)
+    @transform(slots, stage="retract")
     def constraint(p, leaf, state, cells):
         min_ndim = 3 if leaf.batched else 2
         row_dim = 1 if leaf.batched else 0
@@ -2281,18 +2539,19 @@ def spectral_ball(max_norm: float | None = None, power_iterations: int = 8, eps:
     iters = count("power_iterations", power_iterations)
     eps_f = checked("eps", eps, low=0.0, low_open=True)
     cap_f = None if max_norm is None else checked("max_norm", max_norm)
-    keys = ("init_spectral",) if cap_f is None else ()
 
     def _spectral_init(param, grad, group, dtype):
         if param.ndim < 2:
-            return {"init_spectral": None}
+            return None
         if param.is_meta:
-            return {"init_spectral": torch.empty((), dtype=dtype, device=param.device)}
+            return torch.empty((), dtype=dtype, device=param.device)
         p = param.detach().to(dtype)
         sigma = max_singular_value(p.flatten(1), max(iters, 16)) if p.numel() else p.new_zeros(())
-        return {"init_spectral": sigma.reshape(())}
+        return sigma.reshape(())
 
-    @transform(*keys, init=_spectral_init if cap_f is None else None, whole=True, retract=True)
+    slots = (StateSlot("init_spectral", init=_spectral_init, wide=True),) if cap_f is None else ()
+
+    @transform(slots, whole=True, stage="retract")
     def spectral_ball(p, leaf, state, cells):
         min_ndim = 3 if leaf.batched else 2
         if p.ndim < min_ndim or p.numel() == 0:
@@ -2304,34 +2563,32 @@ def spectral_ball(max_norm: float | None = None, power_iterations: int = 8, eps:
     return spectral_ball
 
 
-@transform(
-    hyper=lambda group: {"eps": eps(group)},
-    constants=lambda group: {"mano_dim": (group["step"] - 1) % 2},
-    whole=True,
-    parameter=True,
-)
+def _mano_axis(pf, uf, d, eps_val):
+    p_unit = pf / _scaled_norm(pf, dim=d, keepdim=True).clamp_min(eps_val)
+    su = safe_scale(uf.abs().amax(dim=d, keepdim=True))
+    us = uf / su
+    tangent = us - (us * p_unit).sum(dim=d, keepdim=True) * p_unit
+    out = tangent / _scaled_norm(tangent, dim=d, keepdim=True).clamp_min(eps_val / su)
+    return out * (0.2 * math.sqrt(uf.shape[d]))
+
+
+@transform(hyper=lambda group: {"eps": eps(group)}, whole=True, reads_param=True)
 def mano(u, leaf, state, cells):
     """Mano (arXiv:2601.23000): project momentum onto the tangent space of the alternating column/row
     unit sphere and normalize along that axis, rescaled to RMS 0.2."""
     p, dtype = promote(leaf.param), u.dtype
     if p.ndim < (3 if leaf.batched else 2):
         return u
-    flat_dim = 2 if leaf.batched else 1
-    d = (1 if leaf.batched else 0) + cells["mano_dim"]
-    pf, uf = p.flatten(flat_dim), u.flatten(flat_dim)
+    d0 = 1 if leaf.batched else 0
+    pf, uf = p.flatten(d0 + 1), u.flatten(d0 + 1)
     eps_val = scalar(cells, "eps", dtype)
-    p_unit = pf / _scaled_norm(pf, dim=d, keepdim=True).clamp_min(eps_val)
-    su = safe_scale(uf.abs().amax(dim=d, keepdim=True))
-    us = uf / su
-    tangent = us - (us * p_unit).sum(dim=d, keepdim=True) * p_unit
-    out = tangent / _scaled_norm(tangent, dim=d, keepdim=True).clamp_min(eps_val / su)
-    return (out * (0.2 * math.sqrt(uf.shape[d]))).view_as(u)
+    use_col = batch_view(((leaf.step - 1) & 1) == 0, uf)
+    return torch.where(use_col, _mano_axis(pf, uf, d0, eps_val), _mano_axis(pf, uf, d0 + 1, eps_val)).view_as(u)
 
 
 @transform(
     hyper=lambda group: {"eps": checked("eps", group.get("eps", 1e-8), 0.0, low_open=True)},
-    applies=True,
-    parameter=True,
+    stage="commit",
 )
 def oblique(u, leaf, state, cells):
     """ObliqueAdam: make the update tangent to each column's sphere (flattened to `(rows, rest)`),
@@ -2360,7 +2617,7 @@ def oblique(u, leaf, state, cells):
     return (moved / col_norm).view_as(p)
 
 
-@transform(whole=True, applies=True, parameter=True)
+@transform(whole=True, stage="commit")
 def spel(u, leaf, state, cells):
     """SpEL (arXiv:2601.21487): the EMA's unscaled Newton-Schulz factor, the decoupled step, and the
     parameter projected back onto the Stiefel manifold by the same iteration."""
@@ -2371,7 +2628,7 @@ def spel(u, leaf, state, cells):
     ns_dtype = _ns_dtype(leaf, u)
     lr = scalar(cells, "lr", dtype)
     moved = p * decay_scale(cells, dtype) - lr * newton_schulz(u.flatten(flat_dim), dtype=ns_dtype).view_as(p)
-    return newton_schulz(moved.flatten(flat_dim), dtype=ns_dtype).view_as(p)
+    return newton_schulz(moved.flatten(flat_dim), dtype=wide(p.dtype)).view_as(p)
 
 
 # ---- Shampoo (arXiv:1802.09568): cumulative Grams, inverse fourth roots
@@ -2404,10 +2661,8 @@ def shampoo_init(param, grad, group, dtype):
 
 def inverse_root(gg, eps_val):
     """(gg + eps I) ** -1/4 as its eigenvectors and powered eigenvalues, applied separately."""
-    s_safe = safe_scale(gg.abs().amax(dim=(-2, -1), keepdim=True))
-    values, vectors = torch.linalg.eigh(gg / s_safe)
-    scaled_values = values.clamp_min(0) * s_safe.squeeze(-1) + eps_val
-    return vectors.contiguous(), scaled_values.pow(-0.25)
+    vectors, values, s_safe = _gram_eigh(gg, eps_lift=0, flip=False, return_values=True)
+    return vectors, (values.clamp_min(0) * s_safe.squeeze(-1) + eps_val).pow(-0.25)
 
 
 def spectral(x, vectors, values, side):
@@ -2424,17 +2679,16 @@ def _shampoo_constants(group):
     return {"tick": group["step"] % frequency == 1 % frequency}
 
 
+_shampoo_getter = _group_init(shampoo_init)
+
+
 @transform(
-    "left",
-    "leftvec",
-    "leftval",
-    "right",
-    "rightvec",
-    "rightval",
+    tuple(
+        StateSlot(k, init=_shampoo_getter(k), wide=True)
+        for k in ("left", "leftvec", "leftval", "right", "rightvec", "rightval")
+    ),
     hyper=lambda group: {"eps": eps(group), **h_shampoo(group)},
     constants=_shampoo_constants,
-    init=shampoo_init,
-    wide=("left", "leftvec", "leftval", "right", "rightvec", "rightval"),
     cost=_soap_cost,
     whole=True,
 )
@@ -2573,29 +2827,6 @@ class SpEL(Matrix):
         super().__init__(params, arguments(locals()), **options)
 
 
-class MuonH(Matrix):
-    """MuonH (arXiv:2606.16899): Muon with Hyperball Frobenius-sphere updates on matrices (default
-    `weight_decay=0.0`); the rest take the momentum alone."""
-
-    def __init__(
-        self,
-        params: Any,
-        lr: float = 0.02,
-        betas: tuple[float, float] = (0.95, 0.99),
-        eps: float = 1e-8,
-        weight_decay: float = 0.0,
-        nesterov: bool = True,
-        heavyball_momentum: bool = False,
-        **options: Any,
-    ) -> None:
-        super().__init__(params, arguments(locals()), **options)
-
-    def bodies(self, defaults: Mapping[str, Any]) -> dict[str, tuple[Callable[..., Any], ...]]:
-        nesterov, heavy = defaults["nesterov"], defaults["heavyball_momentum"]
-        ema = (nesterov_momentum if nesterov else momentum) if heavy else (nesterov_ema if nesterov else exp_avg)
-        return {"matrix": (ema, orthogonalize, hyperball), "vector": (ema,)}
-
-
 class Mano(Matrix):
     """Mano (arXiv:2601.23000): momentum projected onto the tangent space of alternating column/row
     unit spheres and normalized along that axis (scaled by `0.2 * sqrt(dim)`), for matrices; AdamW
@@ -2675,14 +2906,28 @@ _OKLS_BETA_Z = tuple(
 )
 
 
+_TRIU_CACHE: dict[tuple[int, torch.device], tuple[Tensor, Tensor]] = {}
+
+
+def _triu_idx(d: int, device: torch.device) -> tuple[Tensor, Tensor]:
+    key = (d, device)
+    idx = _TRIU_CACHE.get(key)
+    if idx is None:
+        t = torch.triu_indices(d, d, device=device)
+        idx = (t[0], t[1])
+        if not torch.compiler.is_compiling():
+            _TRIU_CACHE[key] = idx
+    return idx
+
+
 def _pack_sym(matrix, idx=None):
-    rows, cols = torch.triu_indices(matrix.shape[-1], matrix.shape[-1], device=matrix.device) if idx is None else idx
+    rows, cols = _triu_idx(matrix.shape[-1], matrix.device) if idx is None else idx
     return matrix[..., rows, cols]
 
 
 def _unpack_sym(packed, d, idx=None):
     matrix = torch.empty((*packed.shape[:-1], d, d), dtype=packed.dtype, device=packed.device)
-    rows, cols = torch.triu_indices(d, d, device=packed.device) if idx is None else idx
+    rows, cols = _triu_idx(d, packed.device) if idx is None else idx
     matrix[..., rows, cols] = packed
     matrix[..., cols, rows] = packed
     return matrix
@@ -2780,8 +3025,9 @@ def _okls_init_factor(g, n_batch, dim, other_dim, left, eps_val, dtype, is_meta)
     # sym and frob_sq carry 1/scale^2, so restore the missing factor of scale (without squaring scale).
     s_mat = (math.sqrt(dim) * (scale_s / denom.sqrt())).view(n_batch, 1, 1) * sym
     k_val = _scaled_norm(s_mat, dim=(-2, -1)) / math.sqrt(dim)
-    s_mat = s_mat + (k_val.view(n_batch, 1, 1) + eps_val) * torch.eye(dim, dtype=dtype, device=g.device)
-    return _pack_sym(s_mat), _pack_sym(scaled_cans_coupled_ns(s_mat))
+    s_mat.diagonal(dim1=-2, dim2=-1).add_(k_val.view(n_batch, 1) + eps_val)
+    idx = _triu_idx(dim, g.device)
+    return _pack_sym(s_mat, idx), _pack_sym(scaled_cans_coupled_ns(s_mat), idx)
 
 
 def _okls_init(param, grad, group, dtype):
@@ -2803,20 +3049,20 @@ def _okls_cost(param, group):
 
 def _h_okls(group):
     count("max_precond_dim", group["max_precond_dim"])
-    h = h_adam(group)
+    h = h_adam_raw(group)
     return {**h, "beta2": 1.0 - h["omb2"]}
 
 
+_okls_getter = _group_init(_okls_init)
+
+
 @transform(
-    "exp_avg",
-    "s_left",
-    "p_left",
-    "s_right",
-    "p_right",
+    (
+        StateSlot("exp_avg", init=_okls_getter("exp_avg")),
+        *(StateSlot(k, init=_okls_getter(k), wide=True) for k in ("s_left", "p_left", "s_right", "p_right")),
+    ),
     hyper=_h_okls,
     constants=lambda group: {"shape_scaling": bool(group.get("shape_scaling", True))},
-    init=_okls_init,
-    wide=("s_left", "p_left", "s_right", "p_right"),
     cost=_okls_cost,
     whole=True,
 )
@@ -2839,8 +3085,8 @@ def online_kl_shampoo(u, leaf, state, cells):
     store(state["exp_avg"], mom.view_as(u))
     n_t = g.lerp(mom, b1)
     has_l, has_r = state.get("s_left") is not None, state.get("s_right") is not None
-    idx_l = torch.triu_indices(m, m, device=g.device) if has_l else None
-    idx_r = torch.triu_indices(n, n, device=g.device) if has_r else None
+    idx_l = _triu_idx(m, g.device) if has_l else None
+    idx_r = _triu_idx(n, g.device) if has_r else None
     p_a_old = _unpack_sym(promote(state["p_left"]), m, idx_l).reshape(total_b, m, m) if has_l else None
     p_b_old = _unpack_sym(promote(state["p_right"]), n, idx_r).reshape(total_b, n, n) if has_r else None
     p_a_new = p_b_new = None
@@ -2848,7 +3094,8 @@ def online_kl_shampoo(u, leaf, state, cells):
         s_a = _unpack_sym(promote(state["s_left"]), m, idx_l).reshape(total_b, m, m)
         gpb = torch.bmm(g, p_b_old) if has_r else g
         s_a = s_a * b2 + torch.bmm(gpb, gpb.mT) * (omb2 / n)
-        s_a = 0.5 * (s_a + s_a.mT) + eps_val * torch.eye(m, dtype=s_a.dtype, device=g.device)
+        s_a = 0.5 * (s_a + s_a.mT)
+        s_a.diagonal(dim1=-2, dim2=-1).add_(eps_val)
         p_a_new = scaled_cans_coupled_ns(s_a)
         packed_shape = (b_lead, n_batch, m * (m + 1) // 2) if leaf.batched else (n_batch, m * (m + 1) // 2)
         store(state["s_left"], _pack_sym(s_a, idx_l).reshape(packed_shape))
@@ -2857,7 +3104,8 @@ def online_kl_shampoo(u, leaf, state, cells):
         s_b = _unpack_sym(promote(state["s_right"]), n, idx_r).reshape(total_b, n, n)
         pag = torch.bmm(p_a_old, g) if has_l else g
         s_b = s_b * b2 + torch.bmm(pag.mT, pag) * (omb2 / m)
-        s_b = 0.5 * (s_b + s_b.mT) + eps_val * torch.eye(n, dtype=s_b.dtype, device=g.device)
+        s_b = 0.5 * (s_b + s_b.mT)
+        s_b.diagonal(dim1=-2, dim2=-1).add_(eps_val)
         p_b_new = scaled_cans_coupled_ns(s_b)
         packed_shape = (b_lead, n_batch, n * (n + 1) // 2) if leaf.batched else (n_batch, n * (n + 1) // 2)
         store(state["s_right"], _pack_sym(s_b, idx_r).reshape(packed_shape))
@@ -2896,20 +3144,26 @@ class OnlineKLShampoo(Matrix):
         super().__init__(params, defaults, **options)
 
     def hyper(self, group: Mapping[str, Any], dtype: torch.dtype = torch.float64) -> dict[str, float]:
-        return _adamc_scale_wd(super().hyper(group, dtype), group)
+        cells = super().hyper(group, dtype)
+        limit = count("max_precond_dim", group["max_precond_dim"])
+        for p in group.get("params", ()):
+            if p.ndim >= 2:
+                lm, rn = _okls_factor_sizes(tuple(p.shape), limit)
+                if lm is not None:
+                    _triu_idx(lm, p.device)
+                if rn is not None:
+                    _triu_idx(rn, p.device)
+        max_lr = checked("max_lr", group["max_lr"], 0.0)
+        if max_lr == 0.0:
+            if cells["weight_decay"] != 0.0:
+                checked("max_lr", max_lr, 0.0, low_open=True)
+            cells["weight_decay"] = 0.0
+        else:
+            cells["weight_decay"] = cells["weight_decay"] * cells["lr"] / max_lr
+        return cells
 
 
 # ---- SPlus (arXiv:2506.07254): eigenbasis sign + shape scaling + iterate EMA
-
-
-def _splus_basis(gg, eps_val):
-    gg = promote(gg)
-    if gg.is_meta:
-        return torch.empty_like(gg, dtype=gg.dtype)
-    eps_t = eps_val.to(gg.dtype)
-    s_safe = safe_scale(torch.maximum(gg.abs().amax(dim=(-2, -1), keepdim=True), eps_t))
-    eye = torch.eye(gg.shape[-1], dtype=gg.dtype, device=gg.device)
-    return torch.linalg.eigh(gg / s_safe + (eps_t / s_safe) * eye).eigenvectors.contiguous()
 
 
 def _splus_init(param, grad, group, dtype):
@@ -2935,7 +3189,7 @@ def _h_splus(group):
     count("inverse_every", group["inverse_every"])
     count("max_dim", group["max_dim"])
     return {
-        **h_adam(group),
+        **h_adam_raw(group),
         "ema_rate": checked("ema_rate", group["ema_rate"], 0.0, 1.0, high_open=True),
         "nonstandard_constant": checked("nonstandard_constant", group["nonstandard_constant"], 0.0, low_open=True),
     }
@@ -2951,7 +3205,7 @@ def splus_commit(matrix_scale=True):
     """Sharded SPlus iterate-EMA commit: runs on local shards so `ema` stays sharded with `param`
     under FSDP2/HSDP and `eval()`/`train()` require zero cross-rank communication."""
 
-    @transform("ema", hyper=_h_splus, applies=True, parameter=True)
+    @transform((StateSlot("ema", wide=True),), hyper=_h_splus, stage="commit")
     def commit(u, leaf, state, cells):
         dtype = u.dtype
         if matrix_scale:
@@ -2972,23 +3226,22 @@ def splus_commit(matrix_scale=True):
     return commit
 
 
+_splus_getter = _group_init(_splus_init)
+
+
 @transform(
-    "exp_avg",
-    "left",
-    "right",
-    "qleft",
-    "qright",
+    (
+        StateSlot("exp_avg", init=_splus_getter("exp_avg")),
+        *(StateSlot(k, init=_splus_getter(k), wide=True) for k in ("left", "right", "qleft", "qright")),
+    ),
     hyper=_h_splus,
     constants=_splus_consts,
-    init=_splus_init,
-    wide=("left", "right", "qleft", "qright"),
     cost=lambda p, g: (
         max(p.numel(), sum(d**3 for d in p.shape if d < int(g["max_dim"])) // max(int(g["inverse_every"]), 1))
         if p.ndim == 2
         else p.numel()
     ),
     whole=True,
-    step_dependent=True,
 )
 def splus_matrix(u, leaf, state, cells):
     """SPlus 2D whitening direction: sign in moving Gram eigenbasis (no `param` gather needed)."""
@@ -2998,9 +3251,7 @@ def splus_matrix(u, leaf, state, cells):
     omb2 = scalar(cells, "omb2", dtype)
     m = promote(state["exp_avg"]).lerp(u, omb1)
     store(state["exp_avg"], m)
-    ql, qr = state.get("qleft"), state.get("qright")
-    m_rot = m if ql is None else promote(ql).mT @ m
-    m_rot = m_rot if qr is None else m_rot @ promote(qr)
+    m_rot = project(m, state)
     u_w = promote(u)
     left_next = right_next = None
     if state.get("left") is not None:
@@ -3009,18 +3260,16 @@ def splus_matrix(u, leaf, state, cells):
     if state.get("right") is not None:
         right_next = promote(state["right"]).lerp(_gram_right(u_w), omb2)
         store(state["right"], right_next)
-    upd = m_rot.sign()
-    upd = upd if ql is None else promote(ql) @ upd
-    upd = upd if qr is None else upd @ promote(qr).mT
+    upd = project(m_rot.sign(), state, back=True)
     if cells["tick"]:
         if left_next is not None:
-            store(state["qleft"], _splus_basis(left_next, eps_val))
+            store(state["qleft"], _gram_eigh(left_next, eps_lift=eps_val, flip=False))
         if right_next is not None:
-            store(state["qright"], _splus_basis(right_next, eps_val))
+            store(state["qright"], _gram_eigh(right_next, eps_lift=eps_val, flip=False))
     return upd
 
 
-@transform("exp_avg", hyper=_h_splus)
+@transform(("exp_avg",), hyper=_h_splus)
 def splus_vector(u, leaf, state, cells):
     """SPlus fallback direction for non-2D or oversized parameters: signed EMA."""
     m = promote(state["exp_avg"]).lerp(u, scalar(cells, "omb1", u.dtype))
@@ -3071,67 +3320,23 @@ class SPlus(Modal):
     @staticmethod
     def switch(param, ema_target, group, mode, *, saved=None):
         ema_rate = checked("ema_rate", group["ema_rate"], 0.0, 1.0, high_open=True)
-        if not mode:
-            step_val = float(saved["step"].item()) if "step" in saved else 0.0
-            if step_val <= 0.0:
-                return
-            saved["param_buffer"] = promote(param).clone()
-            denom = 1.0 - ema_rate**step_val
-            write_modal(param, promote(ema_target) / max(denom, 1e-30))
-        elif "param_buffer" in saved:
-            write_modal(param, local(saved.pop("param_buffer")))
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        super().load_state_dict(state_dict)
-        if not (dist.is_initialized() and world() > 1):
+        step_val = float(saved["step"].item()) if (saved is not None and "step" in saved) else 0.0
+        if step_val <= 0.0:
             return
-        for group in self.param_groups:
-            if group.get("train_mode", True) is not False:
-                continue
-            for p in group["params"]:
-                if not isinstance(p, DTensor):
-                    continue
-                lay = layout(p)
-                if lay.mesh_group is None or len(lay.mesh_ranks) <= 1:
-                    continue
-                pg = dist.distributed_c10d._resolve_process_group(lay.mesh_group)
-                st_p = self.state[p]
-                pb = st_p.get("param_buffer")
-                has_plain_full = (
-                    isinstance(pb, Tensor) and not isinstance(pb, DTensor) and tuple(pb.shape) == tuple(p.shape)
-                )
-                flag = torch.tensor([int(has_plain_full)], device=p.device)
-                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=pg)
-                if not flag.item():
-                    continue
-                full = (
-                    pb.detach().to(device=p.device, dtype=wide(p.dtype)).contiguous()
-                    if has_plain_full
-                    else torch.empty(p.shape, dtype=wide(p.dtype), device=p.device)
-                )
-                dist.broadcast(full, src=lay.mesh_ranks[0], group=pg)
-                shard = full[lay.local_slice].contiguous()
-                st_p["param_buffer"] = DTensor.from_local(
-                    shard,
-                    p.device_mesh,
-                    p.placements,
-                    run_check=False,
-                    shape=p.shape,
-                    stride=_contiguous_stride(tuple(p.shape)),
-                )
+        denom = max(1.0 - ema_rate**step_val, 1e-30)
+        held = promote(param).clone()
+        if not mode:
+            write_modal(param, promote(ema_target) / denom)
+            write_modal(ema_target, held)
+        else:
+            write_modal(param, promote(ema_target))
+            write_modal(ema_target, held * denom)
 
 
 # ---- Dion / Dion2 / Dion3 (arXiv:2504.05295 / 2608.11612)
 
 
-def _dion_lr_scale(rows, cols, adjust_lr):
-    if adjust_lr is None:
-        return 1.0
-    if adjust_lr == "spectral_norm":
-        return math.sqrt(rows / max(cols, 1))
-    if adjust_lr == "rms_norm":
-        return 0.2 * math.sqrt(max(rows, cols))
-    raise ValueError(f"invalid adjust_lr={adjust_lr!r}; expected 'spectral_norm', 'rms_norm', or None")
+_DION_LR_MODES = (None, "spectral_norm", "rms_norm")
 
 
 def _dion_rank(shape, group):
@@ -3143,26 +3348,20 @@ def _dion_rank(shape, group):
     return min(max(1, math.ceil(frac * max_r)), max_r)
 
 
-def _dion_init(param, grad, group, dtype):
+def _dion_q_init(param, grad, group, dtype):
     rows, cols = param.shape[0], math.prod(param.shape[1:])
     small = min(rows, cols)
     r = _dion_rank(tuple(param.shape), group)
-    made = {"exp_avg": torch.zeros_like(param, dtype=dtype)}
     if param.is_meta:
-        made["Q"] = torch.empty((small, r), dtype=dtype, device=param.device)
-    else:
-        q = hash_normal(torch.empty((small, r), dtype=dtype, device=param.device), torch.tensor(1, device=param.device))
-        made["Q"] = q / _scaled_norm(q, dim=0, keepdim=True).clamp_min(torch.finfo(dtype).tiny)
-    return made
+        return torch.empty((small, r), dtype=dtype, device=param.device)
+    q = hash_normal(torch.empty((small, r), dtype=dtype, device=param.device), torch.tensor(1, device=param.device))
+    return q / _scaled_norm(q, dim=0, keepdim=True).clamp_min(torch.finfo(dtype).tiny)
 
 
 @transform(
-    "exp_avg",
-    "Q",
+    (StateSlot("exp_avg"), StateSlot("Q", init=_dion_q_init, wide=True)),
     hyper=lambda group: {"mu": checked("mu", group["mu"], 0.0, 1.0), "eps": eps(group)},
-    constants=lambda group: {"adjust_lr": group["adjust_lr"]},
-    init=_dion_init,
-    wide=("Q",),
+    constants=lambda group: {"adjust_lr": _check_lr_scale(group["adjust_lr"], _DION_LR_MODES)},
     cost=lambda p, g: p.numel() * _dion_rank(tuple(p.shape), g),
     whole=True,
 )
@@ -3190,7 +3389,7 @@ def dion(u, leaf, state, cells):
     q_new = torch.where(r_col_norm > tiny, q_new, q_old)
     store(state["Q"], q_new)
     out = (q_new @ p_orth.mT) if transpose else (p_orth @ q_new.mT)
-    return (out * _dion_lr_scale(rows, cols, cells["adjust_lr"])).view_as(u)
+    return (out * _lr_scale(rows, cols, cells["adjust_lr"])).view_as(u)
 
 
 class Dion(Matrix):
@@ -3211,23 +3410,8 @@ class Dion(Matrix):
         adjust_lr: Literal["spectral_norm", "rms_norm"] | None = "spectral_norm",
         **options: Any,
     ) -> None:
-        _dion_lr_scale(1, 1, adjust_lr)
+        _check_lr_scale(adjust_lr, _DION_LR_MODES)
         super().__init__(params, arguments(locals()), **options)
-
-
-def _dion2_keys(normuon):
-    return ("exp_avg", "row_ms") if normuon else ("exp_avg",)
-
-
-def _dion2_init(normuon):
-    def init(param, grad, group, dtype):
-        made = {"exp_avg": torch.zeros_like(param, dtype=dtype)}
-        if normuon:
-            rows = param.shape[0]
-            made["row_ms"] = torch.zeros((rows, 1), dtype=dtype, device=param.device)
-        return made
-
-    return init
 
 
 def dion_shrink(normuon=False):
@@ -3244,17 +3428,26 @@ def dion_shrink(normuon=False):
             cells["muon_beta2"] = checked("muon_beta2", group["muon_beta2"], 0.0, 1.0, high_open=True)
         return cells
 
+    slots = (
+        (StateSlot("exp_avg"), StateSlot("row_ms", init=_row_ms_init, wide=True))
+        if normuon
+        else (StateSlot("exp_avg"),)
+    )
+
+    def _cost(p, g):
+        rows, cols = p.shape[0], math.prod(p.shape[1:])
+        num_sel = rows if (normuon or rows <= cols) else cols
+        return int(p.numel() * num_sel * float(g["fraction"]))
+
     @transform(
-        *_dion2_keys(normuon),
+        slots,
         hyper=_hyper,
         constants=lambda group: {
             "fraction": float(checked("fraction", group["fraction"], 0.0, 1.0, low_open=True)),
             "use_polar_express": bool(group.get("use_polar_express", True)),
-            "adjust_lr": group["adjust_lr"],
+            "adjust_lr": _check_lr_scale(group["adjust_lr"], _DION_LR_MODES),
         },
-        init=_dion2_init(normuon),
-        wide=("row_ms",) if normuon else (),
-        cost=lambda p, g: int(p.numel() * min(p.shape[0], math.prod(p.shape[1:])) * float(g["fraction"])),
+        cost=_cost,
         whole=True,
     )
     def transformed(u, leaf, state, cells):
@@ -3278,18 +3471,15 @@ def dion_shrink(normuon=False):
         ortho_fn = polar_express if cells["use_polar_express"] else newton_schulz
         ortho = ortho_fn(sub, dtype=_ns_dtype(leaf, u))
         if normuon:
-            eps_val = scalar(cells, "eps", dtype)
             idx_v = idx.unsqueeze(-1)
             v_full = promote(state["row_ms"])
             v_sel = torch.gather(v_full, dim=-2, index=idx_v)
-            norm_u = _scaled_norm(ortho, dim=(-2, -1), keepdim=True)
-            v_sel_next = v_sel.lerp(ortho.square().mean(dim=-1, keepdim=True), 1.0 - scalar(cells, "muon_beta2", dtype))
-            v_full_next = v_full.scatter(dim=-2, index=idx_v, src=v_sel_next)
-            store(state["row_ms"], v_full_next)
-            ortho = ortho / (v_sel_next.sqrt() + eps_val)
-            ortho = ortho * (norm_u / _scaled_norm(ortho, dim=(-2, -1), keepdim=True).clamp_min(eps_val))
+            ortho, v_sel_next = _row_ms_normalize(
+                ortho, v_sel, 1.0 - scalar(cells, "muon_beta2", dtype), scalar(cells, "eps", dtype), add_eps=True
+            )
+            store(state["row_ms"], v_full.scatter(dim=-2, index=idx_v, src=v_sel_next))
         out = torch.zeros_like(m).scatter(dim=select_dim, index=idx_exp, src=ortho)
-        return (out * _dion_lr_scale(rows, cols, cells["adjust_lr"])).view_as(u)
+        return (out * _lr_scale(rows, cols, cells["adjust_lr"])).view_as(u)
 
     return transformed
 
@@ -3312,7 +3502,7 @@ class Dion2(Matrix):
         use_polar_express: bool = True,
         **options: Any,
     ) -> None:
-        _dion_lr_scale(1, 1, adjust_lr)
+        _check_lr_scale(adjust_lr, _DION_LR_MODES)
         super().__init__(params, arguments(locals()), **options)
 
 
@@ -3335,7 +3525,7 @@ class Dion3(Matrix):
         use_polar_express: bool = True,
         **options: Any,
     ) -> None:
-        _dion_lr_scale(1, 1, adjust_lr)
+        _check_lr_scale(adjust_lr, _DION_LR_MODES)
         super().__init__(params, arguments(locals()), **options)
 
 
@@ -3348,16 +3538,18 @@ class Dion3(Matrix):
     whole=True,
 )
 def sinkgd(u, leaf, state, cells):
-    """SinkGD (arXiv:2502.06742): stateless alternating row/col L2 normalization scaled by sqrt(cols)."""
+    """SinkGD (arXiv:2502.06742): stateless alternating row/col L2 normalization scaled to unit RMS
+    (`sqrt(cols)` for odd `num_steps`, `sqrt(rows)` for even `num_steps`)."""
     eps_val = scalar(cells, "eps", u.dtype)
     x = u.flatten(2 if leaf.batched else 1)
-    cols = x.shape[-1]
-    for k in range(cells["num_steps"]):
+    rows, cols = x.shape[-2], x.shape[-1]
+    num_steps = cells["num_steps"]
+    for k in range(num_steps):
         dim = -1 if k % 2 == 0 else -2
         s = safe_scale(torch.maximum(x.abs().amax(dim=dim, keepdim=True), eps_val))
         xs = x / s
         x = xs / (xs.norm(dim=dim, keepdim=True) + eps_val / s)
-    return (x * math.sqrt(cols)).view_as(u)
+    return (x * math.sqrt(cols if num_steps % 2 == 1 else rows)).view_as(u)
 
 
 class SinkGD(Matrix):
@@ -3390,13 +3582,23 @@ def _apollo_geom(shape, rank):
     return rows, cols, r, right, ((rows, r) if right else (r, cols))
 
 
-def _apollo_init(param, grad, group, dtype):
+def _apollo_low_zero(param, grad, group, dtype):
     _, _, _, _, low_shape = _apollo_geom(tuple(param.shape), count("rank", group["rank"]))
-    return {
-        "exp_avg": torch.zeros(low_shape, dtype=dtype, device=param.device),
-        "rms": torch.zeros(low_shape, dtype=dtype, device=param.device),
-        "prev_norm": torch.full((), -1.0, dtype=wide(dtype), device=param.device),
-    }
+    return torch.zeros(low_shape, dtype=dtype, device=param.device)
+
+
+def _apollo_prev_init(param, grad, group, dtype):
+    return torch.full((), -1.0, dtype=dtype, device=param.device)
+
+
+def _apollo_slots(group):
+    base = (
+        StateSlot("exp_avg", init=_apollo_low_zero),
+        StateSlot("rms", init=_apollo_low_zero),
+    )
+    return (
+        base if group.get("disable_nl", False) else (*base, StateSlot("prev_norm", init=_apollo_prev_init, wide=True))
+    )
 
 
 def _h_apollo(group):
@@ -3405,13 +3607,11 @@ def _h_apollo(group):
     scale_val = checked("scale", group["scale"], 0.0, low_open=True)
     if group["scale_type"] not in ("channel", "tensor"):
         raise ValueError(f"invalid scale_type={group['scale_type']!r}; expected 'channel' or 'tensor'")
-    return {**h_adam(group), "scale_sqrt": math.sqrt(scale_val)}
+    return {**h_adam_raw(group), "scale_sqrt": math.sqrt(scale_val)}
 
 
 @transform(
-    "exp_avg",
-    "rms",
-    "prev_norm",
+    _apollo_slots,
     hyper=_h_apollo,
     constants=lambda group: {
         "rank": count("rank", group["rank"]),
@@ -3419,8 +3619,6 @@ def _h_apollo(group):
         "scale_type": group["scale_type"],
         "disable_nl": bool(group.get("disable_nl", False)),
     },
-    init=_apollo_init,
-    wide=("prev_norm",),
     cost=lambda p, g: p.numel() * min(int(g["rank"]), p.shape[0], math.prod(p.shape[1:])),
     whole=True,
 )
@@ -3459,7 +3657,8 @@ def apollo(u, leaf, state, cells):
         safe_prev = torch.where(has_prev, prev, torch.ones_like(prev))
         limiter = torch.where(has_prev, (sn / (safe_prev + 1e-8)).clamp_min(1.01) / 1.01, torch.ones_like(sn))
         scaled = scaled / limiter
-        store(state["prev_norm"], (sn / limiter).squeeze(-1).squeeze(-1))
+        next_norm = torch.where(sn > 0, sn / limiter, prev)
+        store(state["prev_norm"], next_norm.squeeze(-1).squeeze(-1))
     return (scaled * scalar(cells, "scale_sqrt", dtype)).view_as(u)
 
 

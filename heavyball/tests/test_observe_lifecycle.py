@@ -226,33 +226,35 @@ def tied():
     step(tlin, opt_lin, {"first.weight": expected_lin}, len(x))
     obs_lin.remove()
 
-    # 2. Tied Embedding + Linear: TrueGrad captures both uses; SNAT captures the Linear output head use only.
+    # 2. Tied Embedding + Linear: TrueGrad captures both uses; SNAT excludes it and routes to gradient=None.
     model = Tied()
     tokens = torch.tensor([0, 1, 2, 0], device="cuda")
     weights = model.embedding.weight.new_tensor([[1, 0.5, -0.5], [-0.25, 1, 0.5], [0.5, -1, 0.25], [0.25, 0.5, 1]])
     control_param = nn.Parameter(model.embedding.weight.detach().clone())
     embedded = gather(tokens[:, None].expand(-1, 2), control_param).tanh()
     (einsum("bi,oi->bo", embedded, control_param) * weights).sum().backward()
-    # Linear-only SNAT reference for the output head using detached embedded activations.
-    h_detached = model.embedding(tokens).tanh().detach()
-    linear_samples = weights[:, :, None] * h_detached[:, None, :]
-    expected_linear_snat = reference_snat(linear_samples, DAMPING)
-    observer = heavyball.observe(model, snat=DAMPING, loss_reduction="sum")
+    observer = heavyball.observe(model, truegrad=True, snat=DAMPING, loss_reduction="sum")
+    param = model.embedding.weight
+    pgs = heavyball.snat_param_groups(model)
+    obs_pgs = observer.param_groups()
+    for groups in (pgs, obs_pgs):
+        snat_ids = {id(p) for g in groups if g.get("gradient") == heavyball.SNAT_KEY for p in g["params"]}
+        none_ids = {id(p) for g in groups if g.get("gradient") is None for p in g["params"]}
+        assert id(param) not in snat_ids and id(param) in none_ids
     optimizer = heavyball.AdamW(
-        heavyball.snat_param_groups(model),
+        pgs,
         lr=LR,
         betas=(0.5, 0.5),
         eps=1e-8,
         weight_decay=0,
         second_moment=heavyball.TRUEGRAD,
+        graft=True,
     )
     control = TGAdamW([control_param], lr=LR, betas=(0.5, 0.5, 0.5), eps=1e-8, weight_decay=0, graft=True)
     (model(tokens) * weights).sum().backward()
-    param = model.embedding.weight
     assert param.grad.is_cuda
-    close(param.snat, expected_linear_snat, len(tokens))
+    assert getattr(param, "snat", None) is None
     close(param.sum_grad_squared, control_param.sum_grad_squared, len(tokens))
-    control_param.grad.copy_(expected_linear_snat)
     before = param.detach().clone()
     optimizer.step()
     control.step()

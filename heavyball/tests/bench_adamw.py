@@ -30,10 +30,10 @@ def make():
 
 
 def build(kind, params):
-    if kind in ("combo", "plain"):
+    if kind in ("max-autotune-no-cudagraphs", "default"):
         from heavyball import AdamW
 
-        return AdamW(params, lr=LR, betas=BETAS, eps=EPS, weight_decay=WD, combo_kernels=kind == "combo")
+        return AdamW(params, lr=LR, betas=BETAS, eps=EPS, weight_decay=WD, compile_mode=kind)
     if kind == "fused":
         return torch.optim.AdamW(params, lr=LR, betas=BETAS, eps=EPS, weight_decay=WD, fused=True)
     if kind == "foreach":

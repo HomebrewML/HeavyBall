@@ -383,17 +383,34 @@ def test_single_wave2_regressions() -> None:
     opt_z = heavyball.AdamW(heavyball.snat_param_groups(mz, truegrad=True), lr=1e-3)
     scaler_z = torch.amp.GradScaler("cuda", init_scale=2.0**16)
     xz = torch.randn(4, 16, device=DEVICE)
+
+    def _exact_s0() -> torch.Tensor:
+        acc = torch.zeros_like(mz[0].weight)
+        with heavyball.pause_observation():
+            for i in range(xz.shape[0]):
+                mz.zero_grad(set_to_none=True)
+                (mz(xz[i : i + 1]).square().mean() / xz.shape[0]).backward()
+                acc.add_(mz[0].weight.grad.square())
+        mz.zero_grad(set_to_none=True)
+        return acc
+
     with heavyball.observe(mz, truegrad=True, snat=0.1, scaler=scaler_z):
         mz(xz).square().mean().backward()
         s0 = mz[0].weight.sum_grad_squared.clone()
+        sn0_max = mz[0].weight.snat.abs().max().item()
+        s0_max = s0.abs().max().item()
+        unscaled_ok = s0_max > 1e-4 and sn0_max < 1e3
+        assert unscaled_ok, f"unexpected initial GradScaler-attached stats: s0_max={s0_max:.3e} sn0_max={sn0_max:.3e}"
         opt_z.step()
+        exact_1 = _exact_s0()
         mz.zero_grad(set_to_none=True)
         mz(xz).square().mean().backward()
-        fresh_none = torch.allclose(mz[0].weight.sum_grad_squared, s0, rtol=5e-2, atol=1e-3)
+        fresh_none = torch.allclose(mz[0].weight.sum_grad_squared, exact_1, rtol=1e-4, atol=1e-6)
         opt_z.step()
+        exact_2 = _exact_s0()
         mz.zero_grad(set_to_none=False)
         mz(xz).square().mean().backward()
-        fresh_zero = torch.allclose(mz[0].weight.sum_grad_squared, s0, rtol=1e-1, atol=1e-3)
+        fresh_zero = torch.allclose(mz[0].weight.sum_grad_squared, exact_2, rtol=1e-4, atol=1e-6)
         opt_z.step()
         mz.zero_grad(set_to_none=True)
         scaler_z.scale(mz(xz).square().mean()).backward()
@@ -406,7 +423,7 @@ def test_single_wave2_regressions() -> None:
         scaler_z.update()
     check(
         "model.zero_grad(True/False) + GradScaler forced-inf skip clears stale observe() stats",
-        fresh_none and fresh_zero and all(torch.isfinite(p).all().item() for p in mz.parameters()),
+        unscaled_ok and fresh_none and fresh_zero and all(torch.isfinite(p).all().item() for p in mz.parameters()),
     )
 
     # 4. Modal eval() checkpoint save/reload -> train() bit-exact continuation.
@@ -624,7 +641,7 @@ def test_single_wave2_regressions() -> None:
         sp0_eval_intact and sp0_train_intact and sp0_mixed_ok and torch.equal(p_sp1, snap_sp1),
     )
 
-    # (b) step_in_backward asymmetric step followed by opt.step() must not reuse stale shared_clock bias correction.
+    # (b) step_in_backward asymmetric step followed by opt.step() must keep independent per-leaf clocks.
     torch.manual_seed(48)
     w_a0 = torch.randn(8, 8, device=DEVICE) * 0.3
     w_b0 = torch.randn(8, 8, device=DEVICE) * 0.3
@@ -654,7 +671,7 @@ def test_single_wave2_regressions() -> None:
     opt_rb.step()
     clock_gap = max((pa - ref_a).abs().max().item(), (pb - ref_b).abs().max().item())
     check(
-        "step_in_backward asymmetric step invalidates shared_clock for subsequent opt.step()",
+        "step_in_backward asymmetric step preserves independent per-leaf clocks for subsequent opt.step()",
         clock_gap <= 1e-6,
         f"gap={clock_gap:.2e}",
     )

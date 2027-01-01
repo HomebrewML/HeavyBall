@@ -32,13 +32,12 @@ def test_fast_promote_codec():
     corrs = torch.arange(-128, 128, dtype=torch.int8, device=DEVICE).repeat(len(edge_bits))
     word = vals.view(torch.int16).to(torch.int32)
     exp = (word >> 7) & 0xFF
-    frac = (word & 0x7F) * 256 + (corrs.to(torch.int32) & 0xFF)
-    mant = (frac + torch.where(exp > 0, 32768, 0)).to(torch.float32) * 2.0**-15
-    old = torch.where(
-        exp == 255,
-        vals.to(torch.float32),
-        torch.where(word < 0, -1.0, 1.0) * mant * torch.exp2(exp.clamp_min(1).to(torch.float32) - 127.0),
-    )
+    q = corrs.to(torch.int32)
+    # Signed RTN bfloat16+8: power-of-two boundary with negative residual steps down one binade.
+    step_exp = torch.where(((word & 0x7F) == 0) & (q < 0) & (exp > 1), exp - 1, exp)
+    corr64 = (q.to(torch.float64) * 2.0**-15) * torch.exp2(step_exp.clamp(1, 254).to(torch.float64) - 127.0)
+    corr64 = torch.where(word < 0, -corr64, corr64)
+    old = (vals.to(torch.float64) + torch.where(exp == 255, 0.0, corr64)).to(torch.float32)
     new = core.promote(core.Stored(vals, corrs))
     fin = ~torch.isnan(old)
     codec_ok = torch.equal(torch.isnan(old), torch.isnan(new)) and torch.equal(
@@ -53,8 +52,8 @@ def test_batched_divergent_clocks():
         "NAdam",
         "MuonAdamW",
         "SOAP",
-        "HeavySOAP",
-        "KLSOAP",
+        "SOAP_trms",
+        "SOAP_kl",
         "KLShampoo",
         "Shampoo",
         "PSGDKron",
@@ -74,7 +73,7 @@ def test_batched_divergent_clocks():
     for name in names:
         spec = ORACLE_SPECS[name]
         hyper = dict(spec.kwargs("core"))
-        if name in ("SOAP", "HeavySOAP", "KLSOAP", "KLShampoo", "Shampoo"):
+        if name in ("SOAP", "SOAP_trms", "SOAP_kl", "KLShampoo", "Shampoo"):
             hyper["precondition_frequency"] = 1
         elif name in ("PSGDKron", "PSGDPRO", "QSGD", "LATHER"):
             hyper.update(max_prob=1.0, min_prob=1.0, flat_start=1e9)

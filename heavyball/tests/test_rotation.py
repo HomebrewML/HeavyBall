@@ -46,17 +46,17 @@ def test_soap_family_rotation():
     """Verify multi-step non-trivial basis rotation transports both first and second moments accurately."""
     names = (
         "SOAP",
-        "KLSOAP",
-        "HeavySOAP",
-        "HeavyKLSOAP",
+        "SOAP_kl",
+        "SOAP_trms",
+        "SOAP_kl_trms_pinv",
         "SOLP",
-        "HeavySOLP",
+        "SOLP_trms",
         "SOAPNAdam",
-        "HeavySOAPNAdam",
+        "SOAPNAdam_trms",
         "SOAPAdEMAMix",
-        "HeavySOAPAdEMAMix",
+        "SOAPAdEMAMix_trms",
         "KLShampoo",
-        "HeavyKLShampoo",
+        "KLShampoo_pinv",
     )
     shape = (5, 4)
     grads = rotating_gradients(shape, steps=6, seed=19)
@@ -96,13 +96,13 @@ def test_soap_family_rotation():
             max_q_move > 0.1 and max_gap <= tol,
             f"q_move={max_q_move:.3f} max_gap={max_gap:.3e}",
         )
-    # Liveness contrast: Heavy* squared-overlap second-moment transport must diverge from non-Heavy* after ticks.
+    # Liveness contrast: transport_rms=True squared-overlap transport must diverge from default after ticks.
     for heavy_name, base_name in (
-        ("HeavySOAP", "SOAP"),
-        ("HeavyKLSOAP", "KLSOAP"),
-        ("HeavySOLP", "SOLP"),
-        ("HeavySOAPNAdam", "SOAPNAdam"),
-        ("HeavySOAPAdEMAMix", "SOAPAdEMAMix"),
+        ("SOAP_trms", "SOAP"),
+        ("SOAP_kl_trms_pinv", "SOAP_kl"),
+        ("SOLP_trms", "SOLP"),
+        ("SOAPNAdam_trms", "SOAPNAdam"),
+        ("SOAPAdEMAMix_trms", "SOAPAdEMAMix"),
     ):
         diff = (final_params[heavy_name] - final_params[base_name]).abs().max().item()
         check(f"liveness {heavy_name} != {base_name} after rotation", diff > 1e-4, f"max_diff={diff:.3e}")
@@ -152,11 +152,11 @@ def test_lather_and_suds_rotation():
 def test_rank_deficient_and_zero_grams():
     names = (
         "SOAP",
-        "KLSOAP",
-        "HeavySOAP",
-        "HeavyKLSOAP",
+        "SOAP_kl",
+        "SOAP_trms",
+        "SOAP_kl_trms_pinv",
         "KLShampoo",
-        "HeavyKLShampoo",
+        "KLShampoo_pinv",
         "Shampoo",
         "PSGDKron",
         "PSGDPRO",
@@ -197,17 +197,17 @@ def test_extreme_finite_scales():
     """Tiny (1e-20) and large (1e15 quadratic-Gram, 1e20 otherwise) finite fp32 gradients stay finite and match fp64."""
     quadratic = {
         "SOAP",
-        "KLSOAP",
-        "HeavySOAP",
-        "HeavyKLSOAP",
+        "SOAP_kl",
+        "SOAP_trms",
+        "SOAP_kl_trms_pinv",
         "SOLP",
-        "HeavySOLP",
+        "SOLP_trms",
         "SOAPNAdam",
-        "HeavySOAPNAdam",
+        "SOAPNAdam_trms",
         "SOAPAdEMAMix",
-        "HeavySOAPAdEMAMix",
+        "SOAPAdEMAMix_trms",
         "KLShampoo",
-        "HeavyKLShampoo",
+        "KLShampoo_pinv",
         "Shampoo",
         "SophiaG",
         "OnlineKLShampoo",

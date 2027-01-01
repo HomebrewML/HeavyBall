@@ -122,7 +122,7 @@ def test_kron_skew_and_geometries():
             max_prob=1.0,
             min_prob=1.0,
             flat_start=1e9,
-            grad_clip_max_amps=None,
+            update_clipping=None,
         )
         counters.clear()
         for g in stream:
@@ -154,7 +154,7 @@ def test_psgd_ns4_muon_scale_and_edge_cases():
     p_same = torch.nn.Parameter(torch.randn(16, 64, device=DEVICE, dtype=torch.bfloat16))
     v = torch.nn.Parameter(torch.randn(16, device=DEVICE, dtype=torch.bfloat16))
     opt = heavyball.PSGDNS4(
-        [p, p_same, v], lr=1e-2, precond_dtype=torch.bfloat16, adjust_lr="muon", storage_dtype="bfloat16+8"
+        [p, p_same, v], lr=1e-2, precond_dtype=torch.bfloat16, adjust_lr="inv_sqrt_in", storage_dtype="bfloat16+8"
     )
     before_init = [q.detach().clone() for q in (p, p_same, v)]
     opt.init_state()
@@ -214,8 +214,8 @@ def test_psgd_ns4_muon_scale_and_edge_cases():
     # Mutating group["beta"] must take effect directly (no shadowing betas default).
     bp1 = torch.nn.Parameter(torch.zeros(8, 8, device=DEVICE, dtype=torch.float64))
     bp2 = torch.nn.Parameter(torch.zeros(8, 8, device=DEVICE, dtype=torch.float64))
-    bo1 = heavyball.PSGDNS4([bp1], lr=1e-2, beta=0.9, precond_lr=0.1, max_prob=0.0, grad_clip_max_amps=None)
-    bo2 = heavyball.PSGDNS4([bp2], lr=1e-2, beta=0.9, precond_lr=0.1, max_prob=0.0, grad_clip_max_amps=None)
+    bo1 = heavyball.PSGDNS4([bp1], lr=1e-2, beta=0.9, precond_lr=0.1, max_prob=0.0, update_clipping=None)
+    bo2 = heavyball.PSGDNS4([bp2], lr=1e-2, beta=0.9, precond_lr=0.1, max_prob=0.0, update_clipping=None)
     g0 = torch.randn(8, 8, device=DEVICE, dtype=torch.float64)
     g1 = torch.randn(8, 8, device=DEVICE, dtype=torch.float64)
     bp1.grad, bp2.grad = g0.clone(), g0.clone()

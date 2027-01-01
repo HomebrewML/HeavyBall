@@ -278,7 +278,7 @@ def ortho_laprop():
     lp = load("laprop_ortho_upstream", f"{REFS}/laprop-optimizer/laprop.py").LaProp
     # Upstream OrthoGrad hardcodes eps=1e-30 inside projection and graft; match LaProp at wd=0.
     p, q = pair((4, 6), torch.float64)
-    mine = heavyball.OrthoLaProp([p], lr=0.01, betas=(0.8, 0.9), eps=1e-15, weight_decay=0.0)
+    mine = heavyball.LaProp([p], lr=0.01, betas=(0.8, 0.9), eps=1e-15, weight_decay=0.0, pre=(heavyball.orthograd,))
     theirs = og([q], base_optimizer_cls=lambda ps: lp(ps, lr=0.01, betas=(0.8, 0.9), eps=1e-15, weight_decay=0.0))
     gen = torch.Generator(device=DEVICE).manual_seed(11)
     worst = 0.0
@@ -288,8 +288,8 @@ def ortho_laprop():
         mine.step()
         theirs.step()
         worst = max(worst, ((p - q).norm() / p.norm()).item())
-    print(f"GAP OrthoLaProp max_relative_norm={worst:.3e}", flush=True)
-    check("OrthoLaProp equals OrthoGrad(LaProp) over four steps", worst <= 1e-10)
+    print(f"GAP LaProp(pre=(orthograd,)) max_relative_norm={worst:.3e}", flush=True)
+    check("LaProp(pre=(orthograd,)) equals OrthoGrad(LaProp) over four steps", worst <= 1e-10)
 
 
 def soap_upstream():

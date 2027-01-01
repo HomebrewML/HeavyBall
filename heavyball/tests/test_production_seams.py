@@ -178,9 +178,8 @@ def run_single_gpu_seams() -> None:
     losses_o = []
     with heavyball.observe(raw_obs, truegrad=True, snat=0.1, snat_abs_damping=1e-4):
         opt_o = heavyball.AdamW(
-            heavyball.snat_param_groups(raw_obs),
+            heavyball.snat_param_groups(raw_obs, truegrad=True),
             lr=1e-3,
-            second_moment=heavyball.TRUEGRAD,
             storage_dtype="bfloat16+8",
             master_weights=True,
         )

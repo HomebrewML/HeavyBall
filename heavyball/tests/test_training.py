@@ -166,7 +166,12 @@ def main():
         ("MSAMLaProp", lambda m: heavyball.MSAMLaProp(m.parameters(), lr=3e-2, sam_step_size=0.01)),
         ("MuonAdamW", lambda m: heavyball.MuonAdamW(m.parameters(), lr=2e-2)),
         ("SOAP", lambda m: heavyball.SOAP(m.parameters(), lr=2e-2, precondition_frequency=5)),
-        ("HeavyKLSOAP", lambda m: heavyball.HeavyKLSOAP(m.parameters(), lr=2e-2, precondition_frequency=5)),
+        (
+            "SOAP_kl_trms_pinv",
+            lambda m: heavyball.SOAP(
+                m.parameters(), lr=2e-2, precondition_frequency=5, kl=True, transport_rms=True, kl_pinv=True
+            ),
+        ),
         ("KLShampoo", lambda m: heavyball.KLShampoo(m.parameters(), lr=2e-2, precondition_frequency=5)),
         ("Shampoo", lambda m: heavyball.Shampoo(m.parameters(), lr=2e-2, precondition_frequency=5)),
         ("PSGDKron", lambda m: heavyball.PSGDKron(m.parameters(), lr=3e-2)),

@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -100,7 +101,7 @@ RMS_STATE = {"rms": "exp_avg_sq"}
 
 @dataclass(frozen=True)
 class OptimizerSpec:
-    optimizer: type
+    optimizer: Any
     oracle: type
     state_map: object
     rollback_key: str
@@ -273,14 +274,29 @@ ORACLE_SPECS = {
     "UnscaledAdamW": OptimizerSpec(
         heavyball.UnscaledAdamW, HB3UnscaledAdamReference, ADAM_STATE, "exp_avg", "betas", BETAS_HYPERS
     ),
-    "SignLaProp": OptimizerSpec(
-        heavyball.SignLaProp, HB3SignLaPropReference, ADAM_STATE, "exp_avg", "betas", BETAS_HYPERS
+    "LaProp_sign": OptimizerSpec(
+        partial(heavyball.LaProp, post=(heavyball.sign,)),
+        HB3SignLaPropReference,
+        ADAM_STATE,
+        "exp_avg",
+        "betas",
+        BETAS_HYPERS,
     ),
-    "OrthoLaProp": OptimizerSpec(
-        heavyball.OrthoLaProp, HB3OrthoLaPropReference, ADAM_STATE, "exp_avg", "betas", BETAS_HYPERS
+    "LaProp_pre_orthograd": OptimizerSpec(
+        partial(heavyball.LaProp, pre=(heavyball.orthograd,)),
+        HB3OrthoLaPropReference,
+        ADAM_STATE,
+        "exp_avg",
+        "betas",
+        BETAS_HYPERS,
     ),
-    "LaPropOrtho": OptimizerSpec(
-        heavyball.LaPropOrtho, HB3LaPropOrthoReference, ADAM_STATE, "exp_avg", "betas", BETAS_HYPERS
+    "LaProp_post_orthograd": OptimizerSpec(
+        partial(heavyball.LaProp, post=(heavyball.orthograd,)),
+        HB3LaPropOrthoReference,
+        ADAM_STATE,
+        "exp_avg",
+        "betas",
+        BETAS_HYPERS,
     ),
     "HyperBallAdamW": OptimizerSpec(
         heavyball.HyperBallAdamW, HB3HyperBallReference, RMS_STATE, "rms", "betas", BETAS_HYPERS
@@ -314,8 +330,8 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "KLSOAP": OptimizerSpec(
-        heavyball.KLSOAP,
+    "SOAP_kl": OptimizerSpec(
+        partial(heavyball.SOAP, kl=True),
         soap_reference(kl=True),
         {},
         "exp_avg",
@@ -324,9 +340,9 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "HeavySOAP": OptimizerSpec(
-        heavyball.HeavySOAP,
-        soap_reference(heavy=True),
+    "SOAP_trms": OptimizerSpec(
+        partial(heavyball.SOAP, transport_rms=True),
+        soap_reference(transport_rms=True),
         {},
         "exp_avg",
         "betas",
@@ -334,9 +350,9 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "HeavyKLSOAP": OptimizerSpec(
-        heavyball.HeavyKLSOAP,
-        soap_reference(kl=True, heavy=True),
+    "SOAP_kl_trms_pinv": OptimizerSpec(
+        partial(heavyball.SOAP, kl=True, transport_rms=True, kl_pinv=True),
+        soap_reference(kl=True, transport_rms=True, kl_pinv=True),
         {},
         "exp_avg",
         "betas",
@@ -354,9 +370,9 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "HeavySOLP": OptimizerSpec(
-        heavyball.HeavySOLP,
-        soap_reference("laprop", heavy=True),
+    "SOLP_trms": OptimizerSpec(
+        partial(heavyball.SOLP, transport_rms=True),
+        soap_reference("laprop", transport_rms=True),
         {},
         "exp_avg",
         "betas",
@@ -374,9 +390,9 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "HeavySOAPNAdam": OptimizerSpec(
-        heavyball.HeavySOAPNAdam,
-        soap_reference("nadam", heavy=True),
+    "SOAPNAdam_trms": OptimizerSpec(
+        partial(heavyball.SOAPNAdam, transport_rms=True),
+        soap_reference("nadam", transport_rms=True),
         {},
         "exp_avg",
         "betas",
@@ -394,9 +410,9 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "HeavySOAPAdEMAMix": OptimizerSpec(
-        heavyball.HeavySOAPAdEMAMix,
-        soap_reference("ademamix", heavy=True),
+    "SOAPAdEMAMix_trms": OptimizerSpec(
+        partial(heavyball.SOAPAdEMAMix, transport_rms=True),
+        soap_reference("ademamix", transport_rms=True),
         {},
         "exp_avg_fast",
         "betas",
@@ -415,9 +431,9 @@ ORACLE_SPECS = {
         core_dtypes=SOAP_DTYPES,
         seeds_first="matrix",
     ),
-    "HeavyKLShampoo": OptimizerSpec(
-        heavyball.HeavyKLShampoo,
-        soap_reference(shampoo=True, heavy=True),
+    "KLShampoo_pinv": OptimizerSpec(
+        partial(heavyball.KLShampoo, kl_pinv=True),
+        soap_reference(shampoo=True, kl_pinv=True),
         {},
         "exp_avg",
         "betas",

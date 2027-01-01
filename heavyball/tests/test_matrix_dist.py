@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import time
+from functools import partial
 
 import torch
 import torch.distributed as dist
@@ -90,6 +91,17 @@ def batch(seed, dtype=torch.float64):
     return torch.randn(8, 6, device="cuda", dtype=dtype)
 
 
+PRESETS = {
+    "SOAP_kl": partial(heavyball.SOAP, kl=True),
+    "SOAP_trms": partial(heavyball.SOAP, transport_rms=True),
+    "SOAP_kl_trms_pinv": partial(heavyball.SOAP, kl=True, transport_rms=True, kl_pinv=True),
+    "SOLP_trms": partial(heavyball.SOLP, transport_rms=True),
+    "SOAPNAdam_trms": partial(heavyball.SOAPNAdam, transport_rms=True),
+    "SOAPAdEMAMix_trms": partial(heavyball.SOAPAdEMAMix, transport_rms=True),
+    "KLShampoo_pinv": partial(heavyball.KLShampoo, kl_pinv=True),
+}
+
+
 def build(mesh_shape, dtype=torch.float64):
     torch.manual_seed(0)
     model = Net().to("cuda", dtype)
@@ -99,8 +111,14 @@ def build(mesh_shape, dtype=torch.float64):
     if mesh_shape:
         names = ("replicate", "shard") if len(mesh_shape) == 2 else ("shard",)
         fully_shard(model, mesh=init_device_mesh("cuda", mesh_shape, mesh_dim_names=names))
-    cls = getattr(heavyball, OPTIMIZER)
+    cls = PRESETS[OPTIMIZER] if OPTIMIZER in PRESETS else getattr(heavyball, OPTIMIZER)
     sig = inspect.signature(cls)
+    if (
+        any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        and isinstance(cls, type)
+        and issubclass(cls, heavyball.PSGDKron)
+    ):
+        sig = inspect.signature(heavyball.PSGDKron)
     hyper = {key: value for key, value in HYPER.items() if key in sig.parameters}
     if (
         "betas" in sig.parameters
@@ -204,7 +222,7 @@ def setting(name, mesh_shape):
     dist.barrier()
     dcp.save({"optimizer": get_optimizer_state_dict(model, opt)}, checkpoint_id=path)
     before_dcp = {key: full(p).detach().clone() for key, p in model.named_parameters()}
-    restored = cls(groups(model), lr=0.5, storage_dtype=STORAGE)
+    restored = cls(groups(model), **{**hyper, "lr": 0.5})
     restored.init_state()
     state = {"optimizer": get_optimizer_state_dict(model, restored)}
     dcp.load(state, checkpoint_id=path)

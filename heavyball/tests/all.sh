@@ -59,19 +59,19 @@ lane_multi() {
 }
 
 FULL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT HyperBallAdamW Lion SignSGD SFAdamW MSAM MSAMLaProp MuonAdamW Scion SOAP Shampoo PSGDKron PSGDLRA LATHER SUDSAdamW Aurora Oblique SpEL SophiaG PSGDNS4 OnlineKLShampoo SPlus Dion Dion2 ADana Adan SinkGD APOLLO Mano)
-FAST_CONTRACTS=(AdamC UnscaledAdamW SignLaProp OrthoLaProp LaPropOrtho Muon MuonH MuonLaProp KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDPRO QSGD PSGDQuad AdaMuon NorMuon PolarGrad Dion3 DanaStarMK4)
-ALL_SINGLE=(training_tiny training_transformer_a training_transformer_b batching_clocks batching_bf16 rotation closure amp observe_lifecycle reference upstream observe stats_and_summary precision_and_hooks sam realworld production_seams full_step basis psgd modern_sota constraints)
+FAST_CONTRACTS=(AdamC UnscaledAdamW LaProp_sign LaProp_pre_orthograd LaProp_post_orthograd Muon MuonH MuonLaProp SOAP_kl SOAP_trms SOAP_kl_trms_pinv SOLP SOLP_trms SOAPNAdam SOAPNAdam_trms SOAPAdEMAMix SOAPAdEMAMix_trms KLShampoo KLShampoo_pinv PSGDPRO QSGD PSGDQuad AdaMuon NorMuon PolarGrad Dion3 DanaStarMK4)
+ALL_SINGLE=(training_tiny training_transformer_a training_transformer_b batching_clocks batching_bf16 rotation closure amp observe_lifecycle reference upstream observe stats_and_summary precision_and_hooks sam realworld production_seams elegance_p2 elegance_p3 full_step basis psgd modern_sota constraints)
 WORLD4_ALL=(
   dist:PSGDLRA dist:SOAP dist:PSGDKron dist:LATHER dist:SpEL dist:PSGDNS4 dist:OnlineKLShampoo
-  dist_smoke:PSGDQuad sharding stats_fsdp stats_hsdp realworld_dist production_seams_dist
-  dist:Muon dist:MuonAdamW dist:Scion dist:KLSOAP dist:KLShampoo dist:Dion dist:Dion2
-  dist_smoke:MuonLaProp dist_smoke:HeavySOAP dist_smoke:HeavyKLSOAP dist_smoke:SOLP dist_smoke:Dion3
+  dist_smoke:PSGDQuad sharding stats_fsdp stats_hsdp elegance_p3_dist realworld_dist production_seams_dist
+  dist:Muon dist:MuonAdamW dist:Scion dist:SOAP_kl dist:KLShampoo dist:Dion dist:Dion2
+  dist_smoke:MuonLaProp dist_smoke:SOAP_trms dist_smoke:SOAP_kl_trms_pinv dist_smoke:SOLP dist_smoke:Dion3
   reshard:MuonAdamW reshard:SOAP reshard:PSGDKron
   dist:Shampoo dist:PSGDPRO dist:QSGD dist:SUDSAdamW dist:SFAdamW dist:SPlus dist:SinkGD
-  dist_smoke:HeavySOLP dist_smoke:SOAPNAdam dist_smoke:HeavySOAPNAdam dist_smoke:SOAPAdEMAMix dist_smoke:MuonH
-  observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp
+  dist_smoke:SOLP_trms dist_smoke:SOAPNAdam dist_smoke:SOAPNAdam_trms dist_smoke:SOAPAdEMAMix dist_smoke:MuonH
+  observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp elegance_p2_dist
   dist:MSAMLaProp dist:HyperBallAdamW dist:Aurora dist:Oblique dist:AdaMuon dist:APOLLO dist:Mano
-  dist_smoke:HeavySOAPAdEMAMix dist_smoke:HeavyKLShampoo dist_smoke:MSAM dist_smoke:NorMuon dist_smoke:PolarGrad
+  dist_smoke:SOAPAdEMAMix_trms dist_smoke:KLShampoo_pinv dist_smoke:MSAM dist_smoke:NorMuon dist_smoke:PolarGrad
   reshard:QSGD reshard:SUDSAdamW reshard:SPlus reshard_ecc:SOAP reshard_ecc:SFAdamW reshard_mw:SOAP reshard_mw:SFAdamW
   sam_fsdp sam_hsdp
 )
@@ -105,17 +105,17 @@ elif [ "$shard_total" -eq 4 ] && [ "$n" -ge 4 ]; then
       wait
       lane world4 "${gpus[0]},${gpus[1]},${gpus[2]},${gpus[3]}" world4_part \
         dist:PSGDLRA dist:SOAP dist:PSGDKron dist:LATHER dist:SpEL dist:PSGDNS4 dist:OnlineKLShampoo \
-        dist_smoke:PSGDQuad sharding stats_fsdp stats_hsdp realworld_dist
+        dist_smoke:PSGDQuad sharding stats_fsdp stats_hsdp elegance_p3_dist realworld_dist
       wait;;
     1)
       lane batching_clocks "${gpus[0]}" single batching_clocks
-      lane mid_single "${gpus[1]}" single closure amp observe_lifecycle modern_sota
+      lane mid_single "${gpus[1]}" single closure amp observe_lifecycle modern_sota elegance_p3
       lane contracts_full_2 "${gpus[2]}" contracts "${FULL_CONTRACTS[@]:18:9}"
       lane contracts_full_3 "${gpus[3]}" contracts "${FULL_CONTRACTS[@]:27:8}"
       wait
       lane world4 "${gpus[0]},${gpus[1]},${gpus[2]},${gpus[3]}" world4_part \
-        dist:Muon dist:MuonAdamW dist:Scion dist:KLSOAP dist:KLShampoo dist:Dion dist:Dion2 \
-        dist_smoke:MuonLaProp dist_smoke:HeavySOAP dist_smoke:HeavyKLSOAP dist_smoke:SOLP dist_smoke:Dion3 \
+        dist:Muon dist:MuonAdamW dist:Scion dist:SOAP_kl dist:KLShampoo dist:Dion dist:Dion2 \
+        dist_smoke:MuonLaProp dist_smoke:SOAP_trms dist_smoke:SOAP_kl_trms_pinv dist_smoke:SOLP dist_smoke:Dion3 \
         reshard:MuonAdamW reshard:SOAP reshard:PSGDKron
       wait;;
     2)
@@ -126,18 +126,18 @@ elif [ "$shard_total" -eq 4 ] && [ "$n" -ge 4 ]; then
       wait
       lane world4 "${gpus[0]},${gpus[1]},${gpus[2]},${gpus[3]}" world4_part \
         dist:Shampoo dist:PSGDPRO dist:QSGD dist:SUDSAdamW dist:SFAdamW dist:SPlus dist:SinkGD \
-        dist_smoke:HeavySOLP dist_smoke:SOAPNAdam dist_smoke:HeavySOAPNAdam dist_smoke:SOAPAdEMAMix dist_smoke:MuonH \
-        observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp production_seams_dist
+        dist_smoke:SOLP_trms dist_smoke:SOAPNAdam dist_smoke:SOAPNAdam_trms dist_smoke:SOAPAdEMAMix dist_smoke:MuonH \
+        observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp elegance_p2_dist production_seams_dist
       wait;;
     3)
       lane train_tf_a "${gpus[0]}" single training_transformer_a
-      lane quick_single "${gpus[1]}" single sam realworld production_seams full_step basis psgd precision_and_hooks
+      lane quick_single "${gpus[1]}" single sam realworld production_seams elegance_p2 full_step basis psgd precision_and_hooks
       lane contracts_fast_2 "${gpus[2]}" contracts_fast "${FAST_CONTRACTS[@]:18:9}"
       lane train_tf_b "${gpus[3]}" single training_transformer_b
       wait
       lane world4 "${gpus[0]},${gpus[1]},${gpus[2]},${gpus[3]}" world4_part \
         dist:MSAMLaProp dist:HyperBallAdamW dist:Aurora dist:Oblique dist:AdaMuon dist:APOLLO dist:Mano \
-        dist_smoke:HeavySOAPAdEMAMix dist_smoke:HeavyKLShampoo dist_smoke:MSAM dist_smoke:NorMuon dist_smoke:PolarGrad \
+        dist_smoke:SOAPAdEMAMix_trms dist_smoke:KLShampoo_pinv dist_smoke:MSAM dist_smoke:NorMuon dist_smoke:PolarGrad \
         reshard:QSGD reshard:SUDSAdamW reshard:SPlus reshard_ecc:SOAP reshard_ecc:SFAdamW reshard_mw:SOAP reshard_mw:SFAdamW sam_fsdp sam_hsdp
       wait;;
   esac

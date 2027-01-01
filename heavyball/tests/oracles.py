@@ -942,7 +942,8 @@ class HB3MSAMReference(Reference):
 class HB3SOAPReference:
     inner = "adam"
     kl = False
-    heavy = False
+    transport_rms = False
+    kl_pinv = False
 
     def __init__(self, param):
         self.param = param.detach().double().clone()
@@ -989,7 +990,7 @@ class HB3SOAPReference:
 
         def weights(q, gg, n):
             eig = (q.T @ gg @ q).diagonal()
-            if self.heavy:
+            if self.kl_pinv:
                 safe = torch.where(eig > eps, eig, torch.ones_like(eig))
                 inv = torch.where(eig > eps, safe.reciprocal(), torch.zeros_like(eig))
             else:
@@ -1091,7 +1092,7 @@ class HB3SOAPReference:
                 for key in ("exp_avg", "exp_avg_fast", "exp_avg_slow"):
                     m = self.state[key]
                     self.state[key] = turn.T @ m if side == "left" else m @ turn
-                if self.heavy:
+                if self.transport_rms:
                     v = self.state["exp_avg_sq"]
                     self.state["exp_avg_sq"] = (turn.T.square() @ v if side == "left" else v @ turn.square()).clamp_min(
                         0
@@ -1171,11 +1172,11 @@ class HB3SGDEmaReference(Reference):
         self.apply(self.exp_avg, lr, weight_decay)
 
 
-def soap_reference(inner="adam", kl=False, heavy=False, shampoo=False):
+def soap_reference(inner="adam", kl=False, transport_rms=False, kl_pinv=False, shampoo=False):
     matrix = type(
         "SOAPRef",
         (HB3KLShampooReference if shampoo else HB3SOAPReference,),
-        {"inner": inner, "kl": kl or shampoo, "heavy": heavy},
+        {"inner": inner, "kl": kl or shampoo, "transport_rms": transport_rms, "kl_pinv": kl_pinv},
     )
     vectors = {
         "adam": HB3AdamReference,
@@ -1463,7 +1464,7 @@ class SophiaGReference(Reference):
         g = grad.detach().double()
         self.exp_avg = self.exp_avg.lerp(g, 1.0 - betas[0])
         if hessian_update_every is not None:
-            step_n = self.age if count is None else count
+            step_n = self.age
             if step_n % hessian_update_every == 1 % hessian_update_every:
                 self.hessian = self.hessian.lerp(g.square(), 1.0 - betas[1])
         denom = rho * bs * self.hessian + eps
@@ -2369,8 +2370,9 @@ class APOLLOReference:
             if self.prev_norm is not None:
                 limiter = max((sn / (self.prev_norm + 1e-8)).item(), 1.01) / 1.01
                 scaled = scaled / limiter
-                self.prev_norm = sn / limiter
-            else:
+                if sn > 0:
+                    self.prev_norm = sn / limiter
+            elif sn > 0:
                 self.prev_norm = sn
         upd = (scaled * (scale**0.5)).view_as(g)
         self.param = self.param * (1.0 - lr * weight_decay) - lr * upd
@@ -2408,8 +2410,7 @@ class ManoReference(Reference):
         if grad is None:
             return
         self.age += 1
-        step_idx = self.age if count is None else count
-        dim = (step_idx - 1) % 2
+        dim = (self.age - 1) % 2
         g = grad.detach().double()
         self.momentum = self.momentum * betas[0] + g
         m = (g + self.momentum * betas[0]) if nesterov else self.momentum

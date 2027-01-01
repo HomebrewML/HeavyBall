@@ -194,7 +194,7 @@ def backends_against_references():
     model, twin = build(), build()
     handle = observe(model, loss_reduction="sum")
     hyper = dict(lr=0.05, betas=(0.8, 0.9), eps=1e-6, weight_decay=0.02)
-    ours = heavyball.AdamW(model.parameters(), second_moment=heavyball.TRUEGRAD, **hyper)
+    ours = heavyball.AdamW(model.parameters(), second_moment=heavyball.TRUEGRAD, graft=True, **hyper)
     theirs = TGAdamW(
         twin.parameters(), lr=hyper["lr"], betas=(0.8, 0.9, 0.9), eps=hyper["eps"], weight_decay=0.0, graft=True
     )
@@ -224,7 +224,13 @@ def backends_against_references():
         model, twin = build(), build()
         handle = observe(model, loss_reduction="sum")
         ours = ours_cls(
-            model.parameters(), lr=0.05, eps=1e-6, weight_decay=0.02, second_moment=heavyball.TRUEGRAD, **ours_kw
+            model.parameters(),
+            lr=0.05,
+            eps=1e-6,
+            weight_decay=0.02,
+            second_moment=heavyball.TRUEGRAD,
+            graft=True,
+            **ours_kw,
         )
         theirs = theirs_cls(twin.parameters(), lr=0.05, eps=1e-6, weight_decay=0.0, graft=True, **theirs_kw)
         for step in range(3):
@@ -313,7 +319,7 @@ def convolutions():
         theirs = theirs_cls(4, 5, 3, stride=2, padding=1).to(DEVICE, torch.float64)
         theirs.load_state_dict(mine.state_dict())
         x = torch.randn(shape, device=DEVICE, dtype=torch.float64)
-        handle = observe(mine, snat=1e-4, loss_reduction="sum")
+        handle = observe(mine, truegrad=True, snat=1e-4, loss_reduction="sum")
         out = mine(x)
         weights = torch.linspace(-1, 1, out.numel(), device=DEVICE, dtype=torch.float64).view_as(out)
         (out * weights).sum().backward()
@@ -336,8 +342,8 @@ def convolutions():
     x = torch.randn(3, 4, 7, 6, device=DEVICE, dtype=torch.float64)
     weights = torch.linspace(-1, 1, 15, device=DEVICE, dtype=torch.float64)
     handles = (
-        observe(conv, snat=1e-4, loss_reduction="sum"),
-        observe(dense, snat=1e-4, loss_reduction="sum"),
+        observe(conv, truegrad=True, snat=1e-4, loss_reduction="sum"),
+        observe(dense, truegrad=True, snat=1e-4, loss_reduction="sum"),
     )
     (conv(x).view(3, 5) * weights.view(3, 5)).sum().backward()
     (dense(x.flatten(1)) * weights.view(3, 5)).sum().backward()
@@ -375,14 +381,14 @@ def mesh_rows(mesh_shape):
     # Compute single-process references before init_process_group so no collectives run on singles.
     singles = [build(7) for _ in range(world)]
     for r, single in enumerate(singles):
-        observe(single, snat=1e-4, distributed="local", loss_reduction="sum")
+        observe(single, truegrad=True, snat=1e-4, distributed="local", loss_reduction="sum")
         t = tokens(10 + r)
         loss(single(t), t).backward()
     dist.init_process_group("nccl")
     model = build(7)
     names = ("replicate", "shard") if len(mesh_shape) == 2 else ("shard",)
     fully_shard(model, mesh=init_device_mesh("cuda", mesh_shape, mesh_dim_names=names))
-    observe(model, snat=1e-4, distributed="local", loss_reduction="sum")
+    observe(model, truegrad=True, snat=1e-4, distributed="local", loss_reduction="sum")
     tok = tokens(10 + rank)
     loss(model(tok), tok).backward()
     ok = True

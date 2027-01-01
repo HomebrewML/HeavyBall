@@ -17,9 +17,9 @@ FP64 = (
     "AdEMAMix",
     "AdamC",
     "UnscaledAdamW",
-    "SignLaProp",
-    "OrthoLaProp",
-    "LaPropOrtho",
+    "LaProp_sign",
+    "LaProp_pre_orthograd",
+    "LaProp_post_orthograd",
     "HyperBallAdamW",
     "Scion",
     "Muon",
@@ -46,6 +46,19 @@ def model(dtype):
     return torch.nn.Sequential(torch.nn.Linear(6, 5), torch.nn.Tanh(), torch.nn.Linear(5, 3)).to("cuda", dtype)
 
 
+PRESETS = {
+    "LaProp_sign": (lambda ps, **kw: heavyball.LaProp(ps, post=(heavyball.sign,), **kw), "Sign" + "LaProp"),
+    "LaProp_pre_orthograd": (
+        lambda ps, **kw: heavyball.LaProp(ps, pre=(heavyball.orthograd,), **kw),
+        "Ortho" + "LaProp",
+    ),
+    "LaProp_post_orthograd": (
+        lambda ps, **kw: heavyball.LaProp(ps, post=(heavyball.orthograd,), **kw),
+        "LaProp" + "Ortho",
+    ),
+}
+
+
 def main():
     started = time.monotonic()
     import heavyball32
@@ -57,8 +70,13 @@ def main():
         ours, theirs = model(dtype), model(dtype)
         hyper = HYPER.get(name, HYPER["default"])
         try:
-            mine = getattr(heavyball, name)(ours.parameters(), **hyper)
-            reference = getattr(heavyball32, name)(theirs.parameters(), **hyper)
+            if name in PRESETS:
+                make_mine, ref_name = PRESETS[name]
+                mine = make_mine(ours.parameters(), **hyper)
+                reference = getattr(heavyball32, ref_name)(theirs.parameters(), **hyper)
+            else:
+                mine = getattr(heavyball, name)(ours.parameters(), **hyper)
+                reference = getattr(heavyball32, name)(theirs.parameters(), **hyper)
             for step in range(4):
                 torch.manual_seed(100 + step)
                 x = torch.randn(8, 6, device="cuda", dtype=dtype)

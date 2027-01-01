@@ -1,7 +1,7 @@
 """GPU verification gate for composable weight constraints, MuonH, and Mano.
 
 Checks:
-- `hyperball` fixed for `parameter=True` and `batch_view` under batched `whole=True` chains
+- `hyperball` fixed for `reads_param=True` and `batch_view` under batched `whole=True` chains
   (`MuonH`, `PSGDNS4(..., post=(hyperball,))`, `AdamW`, `ADana`, `Mano`), plus exact match against
   NVIDIA Emerging-Optimizers `HyperballHook` equation (`wd=0`), `zero`/`None`/`1e20` grads,
   `bfloat16+8`, meta `summary()`, and loud `ValueError` on `cautious_weight_decay=True`.
@@ -492,7 +492,7 @@ def test_mano_upstream_and_edge_cases():
         f"drift={drift:.2e} breaks={breaks}",
     )
 
-    # retract projections compose cleanly with cautious_weight_decay and on applies=True optimizers.
+    # retract projections compose cleanly with cautious_weight_decay and on stage="commit" optimizers.
     p_cwd_fb = torch.nn.Parameter(torch.randn(10, 6, device=DEVICE, dtype=torch.float64))
     p_plain_fb = torch.nn.Parameter(p_cwd_fb.detach().clone())
     r_fb = p_cwd_fb.detach().norm().item()

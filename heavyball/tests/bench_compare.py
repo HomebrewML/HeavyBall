@@ -107,9 +107,7 @@ def main() -> None:
     parser.add_argument("--seq", type=int, default=128)
     parser.add_argument("--vocab", type=int, default=4096)
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
-    parser.add_argument(
-        "--storage", choices=("float32", "bfloat16", "bfloat16+8", "bfloat16+16", "float16"), default="float32"
-    )
+    parser.add_argument("--storage", choices=("float32", "bfloat16", "bfloat16+8", "float16"), default="float32")
     parser.add_argument("--master-weights", choices=("none", "bfloat16+8", "bfloat16+16"), default="none")
     parser.add_argument("--max-precond-dim", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=2)

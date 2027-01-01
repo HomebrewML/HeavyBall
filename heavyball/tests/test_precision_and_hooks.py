@@ -1,6 +1,6 @@
-"""Verification gates for Milestone 1 & 4: float16 stochastic rounding, lossless bfloat16+16 storage,
-transparent master_weights (True/"bfloat16+16" and "bfloat16+8") across elementwise/Modal/SAM/whole-leaf/
-retraction families, and opt-in compiled step_in_backward hooks."""
+"""Verification gates for Milestone 1 & 4: float16 stochastic rounding, signed-RTN bfloat16+8 storage,
+lossless bfloat16+16 master weights (True/"bfloat16+16" and "bfloat16+8") across elementwise/Modal/SAM/
+whole-leaf/retraction families, and opt-in compiled step_in_backward hooks."""
 
 import math
 import sys
@@ -159,13 +159,45 @@ def test_bfloat16_plus_16_lossless() -> None:
     rtn_ok = (bf_err <= 0.5 * bf_ulp * (1.0 + 1e-6)).all().item()
     inf_ok = torch.equal(restored[torch.isinf(vals)], vals[torch.isinf(vals)])
     nan_ok = torch.isnan(restored[torch.isnan(vals)]).all().item()
+    u8_shape_ok = ecc.dtype is torch.uint8 and ecc.shape == (*vals.shape, 2)
     check(
-        "bfloat16+16 exact bit-identical fp32 round-trip + round-to-nearest bf16 (normals, subnormals, +-0, +-inf, NaN)",
-        bits_exact and rtn_ok and inf_ok and nan_ok,
-        f"bits_exact={bits_exact} rtn_ok={rtn_ok}",
+        "master_weights bfloat16+16 exact bit-identical fp32 round-trip + round-to-nearest bf16 (normals, subnormals, +-0, +-inf, NaN)",
+        bits_exact and rtn_ok and inf_ok and nan_ok and u8_shape_ok,
+        f"bits_exact={bits_exact} rtn_ok={rtn_ok} u8_shape_ok={u8_shape_ok}",
     )
 
-    # 2. Optimizer trajectory with storage_dtype="bfloat16+16" matches "float32" bit-for-bit on fp32 params.
+    # 2. Signed-RTN bfloat16+8: zero magnitude bias on bf16 primary & reconstructed value, negative int8 residuals.
+    step = torch.tensor(7, dtype=torch.int64, device=DEVICE)
+    with _rounding_scope(step, 0, vals.numel(), 23):
+        bf8, ecc8 = _pack_bf16_ecc(vals, torch.int8)
+    r8 = promote(Stored(bf8, ecc8))
+    u_mag = 1.0 + torch.rand(200_000, dtype=torch.float32, device=DEVICE)
+    u_sign = torch.where(torch.rand(200_000, dtype=torch.float32, device=DEVICE) < 0.5, -1.0, 1.0)
+    u_vals = u_mag * u_sign
+    with _rounding_scope(step, 0, u_vals.numel(), 29):
+        bf8_u, ecc8_u = _pack_bf16_ecc(u_vals, torch.int8)
+    r8_u = promote(Stored(bf8_u, ecc8_u))
+    bf_mag_bias = (bf8_u.float().abs() - u_vals.abs()).mean().item()
+    r8_mag_bias = (r8_u.abs() - u_vals.abs()).mean().item()
+    r8_max_err = (r8_u - u_vals).abs().max().item()
+    bf8_ok = (
+        ecc8.dtype is torch.int8
+        and ecc8.shape == vals.shape
+        and (ecc8 < 0).any().item()
+        and (ecc8_u < 0).any().item()
+        and torch.equal(r8[torch.isinf(vals)], vals[torch.isinf(vals)])
+        and torch.isnan(r8[torch.isnan(vals)]).all().item()
+        and abs(bf_mag_bias) < 1e-4
+        and abs(r8_mag_bias) < 1e-5
+        and r8_max_err <= 2.0**-15 * (1.0 + 1e-5)
+    )
+    check(
+        "bfloat16+8 signed-RTN pack/promote unbiased on bf16 primary + reconstructed value with negative int8 residuals",
+        bf8_ok,
+        f"bf_mag_bias={bf_mag_bias:.2e} r8_mag_bias={r8_mag_bias:.2e} max_err={r8_max_err:.2e}",
+    )
+
+    # 3. Optimizer trajectory with storage_dtype="bfloat16+8" compiles cleanly and uses signed int8 residuals.
     match_ok = True
     max_gap = 0.0
     for cls, kw in (
@@ -177,7 +209,7 @@ def test_bfloat16_plus_16_lossless() -> None:
         torch.manual_seed(33)
         p_a = [nn.Parameter(torch.randn(12, 8, device=DEVICE)), nn.Parameter(torch.randn(8, device=DEVICE))]
         p_b = [nn.Parameter(p.detach().clone()) for p in p_a]
-        opt_a = cls(p_a, storage_dtype="bfloat16+16", **kw)
+        opt_a = cls(p_a, storage_dtype="bfloat16+8", **kw)
         opt_b = cls(p_b, storage_dtype="float32", **kw)
         counters.clear()
         for step_i in range(5):
@@ -190,15 +222,12 @@ def test_bfloat16_plus_16_lossless() -> None:
         breaks = len(counters["graph_break"])
         gap = max((pa - pb).abs().max().item() for pa, pb in zip(p_a, p_b))
         max_gap = max(max_gap, gap)
-        has_u8_16 = any(
-            v.dtype is torch.uint8 and v.shape == (*p.shape, 2)
-            for p in p_a
-            for k, v in opt_a.state[p].items()
-            if k.endswith(".ecc")
-        )
-        match_ok &= gap <= 1e-6 and breaks == 0 and has_u8_16
+        ecc_vals = [v for p in p_a for k, v in opt_a.state[p].items() if k.endswith(".ecc")]
+        has_i8 = bool(ecc_vals) and all(v.dtype is torch.int8 for v in ecc_vals)
+        has_neg = any((v < 0).any().item() for v in ecc_vals)
+        match_ok &= gap <= 1e-3 and breaks == 0 and has_i8 and has_neg
     check(
-        "storage_dtype='bfloat16+16' matches 'float32' across AdamW/MuonAdamW/SOAP/PSGDKron",
+        "storage_dtype='bfloat16+8' signed-RTN matches 'float32' across AdamW/MuonAdamW/SOAP/PSGDKron",
         match_ok,
         f"max_gap={max_gap:.2e}",
     )
@@ -289,7 +318,8 @@ def test_master_weights() -> None:
             (promote(Stored(p.detach(), opt_mw.state[p]["param.ecc"])) - rm.detach()).abs().max().item()
             for p, rm in zip(p_mw, ref_masters)
         )
-        # Newton-Schulz / Polar Express intentionally runs in bf16 when param.dtype is bfloat16; fp32-compute families match to 1e-6.
+        # Newton-Schulz / Polar Express runs in bf16 when param.dtype is bfloat16 (SpEL's Stiefel retraction runs
+        # in wide(p.dtype)=fp32, while its update NS factor still uses bf16); fp32-compute families match to 1e-6.
         ns_bf16 = label in ("MuonAdamW", "SpEL", "Scion", "Muon+spectral_ball")
         tol = 2e-2 if ns_bf16 else 1e-6
         bf_gap = max(
@@ -548,14 +578,13 @@ def test_step_in_backward() -> None:
         f"deferred={peak_deferred / 1048576:.1f}MiB hook={peak_hook / 1048576:.1f}MiB saved={saved_mb:.1f}MiB",
     )
 
-    # 4. Loud rejection of incompatible optimizers.
+    # 4. Loud rejection of incompatible optimizers (palm=True is now supported in-graph!).
     p = nn.Parameter(torch.randn(8, 8, device=DEVICE))
     bad_opts = [
         ("SOAP", heavyball.SOAP([p], lr=1e-2)),
         ("MuonAdamW", heavyball.MuonAdamW([p], lr=1e-2)),
         ("SFAdamW", heavyball.SFAdamW([p], lr=1e-2)),
         ("SAM", heavyball.SAM(heavyball.AdamW([p], lr=1e-2))),
-        ("palm", heavyball.AdamW([p], lr=1e-2, palm=True)),
         ("TRUEGRAD", heavyball.AdamW([p], lr=1e-2, second_moment=heavyball.TRUEGRAD)),
         ("SNAT_KEY", heavyball.SGD([p], lr=1e-2, gradient=heavyball.SNAT_KEY)),
     ]
@@ -565,10 +594,15 @@ def test_step_in_backward() -> None:
             step_in_backward(opt_bad)  # type: ignore[arg-type]
         except ValueError:
             rejected.append(name)
+    m_palm = nn.Sequential(nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False)).to(DEVICE)
+    opt_palm = heavyball.AdamW(m_palm.parameters(), lr=1e-2, palm=True)
+    with step_in_backward(opt_palm) as h_palm:
+        m_palm(torch.randn(4, 8, device=DEVICE)).square().mean().backward()
+        palm_graphs = len(h_palm._compiled)
     check(
-        "step_in_backward loudly rejects incompatible optimizers",
-        len(rejected) == len(bad_opts),
-        f"rejected={rejected}",
+        "step_in_backward loudly rejects incompatible optimizers and supports palm=True",
+        len(rejected) == len(bad_opts) and palm_graphs == 1 and all(q.grad is None for q in m_palm.parameters()),
+        f"rejected={rejected} palm_graphs={palm_graphs}",
     )
 
 

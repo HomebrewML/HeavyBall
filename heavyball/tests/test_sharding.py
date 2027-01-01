@@ -16,7 +16,7 @@ from torch.distributed.tensor.placement_types import _StridedShard
 
 import heavyball
 from heavyball.optimizer import compile_step
-from heavyball.sharding import AllGatherExchange, Exchange, ShardExchange, WorldExchange, layout, owners
+from heavyball.sharding import AllGatherExchange, Exchange, layout, owners
 
 SHAPES = [(5, 3), (8, 4), (7, 7), (2, 9), (1, 6)]
 RESULTS = []
@@ -197,7 +197,7 @@ def submesh_pp_fsdp():
     stage = rank // 2
     sub_members = (0, 1) if stage == 0 else (2, 3)
 
-    # 1. Exchange / ShardExchange / WorldExchange / AllGatherExchange strictly on the 2-rank sub-mesh.
+    # 1. Exchange(mode="shard"|"world") / AllGatherExchange strictly on the 2-rank sub-mesh.
     torch.manual_seed(10 + stage)
     shapes = [(5, 4), (7, 3), (3, 6)]
     model = Leaves(shapes).cuda()
@@ -212,8 +212,8 @@ def submesh_pp_fsdp():
     sub_owners = [sub_members[i % len(sub_members)] for i in range(len(params))]
     ex_ok = True
     for ex in (
-        ShardExchange(layouts, sub_owners),
-        WorldExchange(layouts, sub_owners),
+        Exchange(layouts, sub_owners, mode="shard"),
+        Exchange(layouts, sub_owners, mode="world"),
         AllGatherExchange(layouts),
     ):
 
@@ -224,7 +224,7 @@ def submesh_pp_fsdp():
         compiled = compile_step(_run, combo=True)
         out = compiled(grads)
         ex_ok &= all(torch.equal(o, (2 * f + 1)[lay.local_slice]) for o, lay, f in zip(out, layouts, fulls))
-    check("submesh_pp_fsdp ShardExchange/WorldExchange/AllGatherExchange compiled", ex_ok)
+    check("submesh_pp_fsdp Exchange(shard/world)/AllGatherExchange compiled", ex_ok)
 
     # 2. Optimizers (AdamW, SOAP, MuonAdamW, SPlus) on each independent 2-rank sub-mesh match single-GPU.
     opt_ok = True
@@ -319,7 +319,7 @@ def tp_and_2d_sharding():
         ("tp_shard1", mesh_1d, (Shard(1),), [(5, 7), (4, 5), (3, 1)]),
         ("2d_fsdp_tp", mesh_2d, (Shard(0), Shard(1)), [(5, 7), (3, 5), (4, 4)]),
     ):
-        # 1. Exchange / ShardExchange / AllGatherExchange with uneven & empty shards.
+        # 1. Exchange(mode="shard"|"world") / AllGatherExchange with uneven & empty shards.
         torch.manual_seed(70)
         full_tensors = [torch.randn(s, device="cuda", dtype=torch.float64) for s in shapes]
         dts = [distribute_tensor(t.clone(), mesh, placements) for t in full_tensors]
@@ -328,7 +328,11 @@ def tp_and_2d_sharding():
         dtypes = [t.dtype for t in locals_]
         assigned = owners([t.numel() for t in full_tensors], dist.get_world_size())
         ex_ok = True
-        for ex in (ShardExchange(layouts, assigned), WorldExchange(layouts, assigned), AllGatherExchange(layouts)):
+        for ex in (
+            Exchange(layouts, assigned, mode="shard"),
+            Exchange(layouts, assigned, mode="world"),
+            AllGatherExchange(layouts),
+        ):
 
             def _fn(ls, _ex=ex, _dt=dtypes):
                 got = _ex.gather(ls, _dt)
@@ -337,7 +341,7 @@ def tp_and_2d_sharding():
             compiled = compile_step(_fn, combo=True)
             out = compiled(locals_)
             ex_ok &= all(torch.equal(o, (2 * f + 1)[lay.local_slice]) for o, lay, f in zip(out, layouts, full_tensors))
-        check(f"{label} ShardExchange/WorldExchange/AllGatherExchange compiled", ex_ok)
+        check(f"{label} Exchange(shard/world)/AllGatherExchange compiled", ex_ok)
 
         # 2. Optimizers + constraints + master_weights match single-GPU exactly with 0 graph breaks.
         opt_ok = True
@@ -442,7 +446,7 @@ def tp_and_2d_sharding():
         def forward(self, x):
             return self.w2(torch.nn.functional.gelu(self.w1(self.norm(x))))
 
-    # Verify exchanges (ShardExchange, WorldExchange, AllGatherExchange) on _StridedShard shapes.
+    # Verify exchanges (Exchange(mode="shard"|"world"), AllGatherExchange) on _StridedShard shapes.
     strided_pl = (_StridedShard(0, split_factor=2), Shard(0))
     torch.manual_seed(130)
     strided_fulls = [torch.randn(s, device="cuda", dtype=torch.float64) for s in [(12, 7), (8, 5), (16, 6)]]
@@ -453,8 +457,8 @@ def tp_and_2d_sharding():
     strided_owners = owners([t.numel() for t in strided_fulls], dist.get_world_size())
     s_ex_ok = True
     for ex in (
-        ShardExchange(strided_lays, strided_owners),
-        WorldExchange(strided_lays, strided_owners),
+        Exchange(strided_lays, strided_owners, mode="shard"),
+        Exchange(strided_lays, strided_owners, mode="world"),
         AllGatherExchange(strided_lays),
     ):
 
@@ -466,7 +470,7 @@ def tp_and_2d_sharding():
         s_ex_ok &= all(
             torch.equal(o, (2 * f + 1)[lay.local_slice]) for o, lay, f in zip(out, strided_lays, strided_fulls)
         )
-    check("2d_strided_shard uneven ShardExchange/WorldExchange/AllGatherExchange compiled", s_ex_ok)
+    check("2d_strided_shard uneven Exchange(shard/world)/AllGatherExchange compiled", s_ex_ok)
 
     # Full parallelize_module + fully_shard parity across AdamW, MuonAdamW, SOAP, PSGDKron, Oblique, row_ball.
     for opt_label, cls, kw in (

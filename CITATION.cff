@@ -11,8 +11,8 @@ authors:
 repository-code: "https://github.com/HomebrewML/HeavyBall"
 url: "https://github.com/HomebrewML/HeavyBall"
 license: BSD-2-Clause
-version: "4.0.2"
-date-released: "2026-12-27"
+version: "4.0.3"
+date-released: "2027-01-01"
 keywords:
   - pytorch
   - optimizer

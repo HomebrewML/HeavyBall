@@ -19,7 +19,7 @@ gate() {
     echo "NO SUMMARY (exit $ec)"
     grep -v "^W0\|UserWarning\|return func\|^  check(\|FutureWarning" "gate_$name.log" | tail -25
   }
-  if [ "$ec" -ne 0 ] || ! grep -q "^SUMMARY" "gate_$name.log" || grep -qE "^SUMMARY.* failed=[1-9]" "gate_$name.log"; then
+  if [ "$ec" -ne 0 ] || ! grep -q "^SUMMARY" "gate_$name.log" || grep -qE "^SUMMARY.* (failed|skipped)=[1-9]" "gate_$name.log"; then
     failed=$((failed + 1))
   fi
 }
@@ -62,13 +62,15 @@ run_world4_token() {
     observe_lifecycle_hsdp) gate observe_lifecycle_hsdp run_torchrun 4 -m heavyball.tests.test_observe_lifecycle_dist 2x2;;
     sam_fsdp) gate sam_fsdp run_torchrun 4 -m heavyball.tests.test_sam --mesh 4;;
     sam_hsdp) gate sam_hsdp run_torchrun 4 -m heavyball.tests.test_sam --mesh 2x2;;
+    elegance_p2_dist) gate elegance_p2_dist run_torchrun 4 -m heavyball.tests.test_elegance_phase2_dist;;
+    elegance_p3_dist) gate elegance_p3_dist run_torchrun 4 -m heavyball.tests.test_elegance_phase3_dist;;
     realworld_dist) gate realworld_dist run_torchrun 4 -m heavyball.tests.test_realworld --mode dist;;
     production_seams_dist) gate production_seams_dist run_torchrun 4 -m heavyball.tests.test_production_seams --mode dist --only fsdp4_AdamW_mw_compile,fsdp4_MuonAdamW_mw,dcp;;
     *) echo "unknown world4 token: $tok" >&2; failed=$((failed + 1));;
   esac
 }
-ALL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT AdamC UnscaledAdamW SignLaProp OrthoLaProp LaPropOrtho HyperBallAdamW Scion Muon MuonH MuonAdamW MuonLaProp SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD PSGDLRA LATHER SUDSAdamW SFAdamW MSAMLaProp Lion SignSGD MSAM AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Mano Shampoo SophiaG PSGDNS4 PSGDQuad OnlineKLShampoo SPlus Dion Dion2 Dion3 ADana DanaStarMK4 Adan SinkGD APOLLO)
-ALL_DIST=(PSGDLRA Muon MuonH MuonAdamW MuonLaProp Scion SOAP KLSOAP HeavySOAP HeavyKLSOAP SOLP HeavySOLP SOAPNAdam HeavySOAPNAdam SOAPAdEMAMix HeavySOAPAdEMAMix KLShampoo HeavyKLShampoo PSGDKron PSGDPRO QSGD LATHER SUDSAdamW SFAdamW MSAMLaProp MSAM HyperBallAdamW AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Mano Shampoo PSGDNS4 PSGDQuad OnlineKLShampoo SPlus Dion Dion2 Dion3 SinkGD APOLLO)
+ALL_CONTRACTS=(AdamW SGD RMSprop LaProp NAdam AdEMAMix ADOPT AdamC UnscaledAdamW LaProp_sign LaProp_pre_orthograd LaProp_post_orthograd HyperBallAdamW Scion Muon MuonH MuonAdamW MuonLaProp SOAP SOAP_kl SOAP_trms SOAP_kl_trms_pinv SOLP SOLP_trms SOAPNAdam SOAPNAdam_trms SOAPAdEMAMix SOAPAdEMAMix_trms KLShampoo KLShampoo_pinv PSGDKron PSGDPRO QSGD PSGDLRA LATHER SUDSAdamW SFAdamW MSAMLaProp Lion SignSGD MSAM AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Mano Shampoo SophiaG PSGDNS4 PSGDQuad OnlineKLShampoo SPlus Dion Dion2 Dion3 ADana DanaStarMK4 Adan SinkGD APOLLO)
+ALL_DIST=(PSGDLRA Muon MuonH MuonAdamW MuonLaProp Scion SOAP SOAP_kl SOAP_trms SOAP_kl_trms_pinv SOLP SOLP_trms SOAPNAdam SOAPNAdam_trms SOAPAdEMAMix SOAPAdEMAMix_trms KLShampoo KLShampoo_pinv PSGDKron PSGDPRO QSGD LATHER SUDSAdamW SFAdamW MSAMLaProp MSAM HyperBallAdamW AdaMuon NorMuon PolarGrad Aurora Oblique SpEL Mano Shampoo PSGDNS4 PSGDQuad OnlineKLShampoo SPlus Dion Dion2 Dion3 SinkGD APOLLO)
 case "${1:-}" in
 contracts)
   names=("${@:2}")
@@ -86,7 +88,7 @@ contracts_fast)
   done;;
 single)
   names=("${@:2}")
-  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam realworld production_seams upstream training_tiny training_transformer_a training_transformer_b)
+  [ ${#names[@]} -eq 0 ] && names=(full_step rotation batching_clocks batching_bf16 amp observe observe_lifecycle stats_and_summary precision_and_hooks closure reference basis psgd modern_sota constraints sam realworld production_seams elegance_p2 elegance_p3 upstream training_tiny training_transformer_a training_transformer_b)
   for name in "${names[@]}"; do
     case "$name" in
       full_step) gate full_step python3 -m heavyball.tests.test_full_step;;
@@ -108,6 +110,8 @@ single)
       sam) gate sam python3 -m heavyball.tests.test_sam;;
       realworld) gate realworld python3 -m heavyball.tests.test_realworld --mode single;;
       production_seams) gate production_seams python3 -m heavyball.tests.test_production_seams --mode single;;
+      elegance_p2) gate elegance_p2 python3 -m heavyball.tests.test_elegance_phase2;;
+      elegance_p3) gate elegance_p3 python3 -m heavyball.tests.test_elegance_phase3;;
       upstream) gate upstream python3 -m heavyball.tests.test_upstream;;
       training) gate training python3 -m heavyball.tests.test_training;;
       training_tiny) gate training_tiny python3 -m heavyball.tests.test_training --suite tiny;;
@@ -137,7 +141,7 @@ world4)
     run_world4_token "reshard_ecc:$name"
     run_world4_token "reshard_mw:$name"
   done
-  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp realworld_dist production_seams_dist; do
+  for tok in stats_fsdp stats_hsdp observe_fsdp observe_hsdp observe_lifecycle_fsdp observe_lifecycle_hsdp sam_fsdp sam_hsdp elegance_p2_dist elegance_p3_dist realworld_dist production_seams_dist; do
     run_world4_token "$tok"
   done;;
 world4_part)

@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  One drop-in <code>torch.optim.Optimizer</code> interface spanning <code>AdamW</code>, <code>Muon</code>, <code>SOAP</code>, <code>Shampoo</code>, <code>PSGD</code>, and 57 more — compiled end-to-end with <code>torch.compile</code> and built natively for PyTorch FSDP2, HSDP, and 2D Tensor Parallelism.
+  One drop-in <code>torch.optim.Optimizer</code> interface spanning <code>AdamW</code>, <code>Muon</code>, <code>SOAP</code>, <code>Shampoo</code>, <code>PSGD</code>, and 47 more — compiled end-to-end with <code>torch.compile</code> and built natively for PyTorch FSDP2, HSDP, and 2D Tensor Parallelism.
 </p>
 
 <p align="center">
@@ -110,11 +110,10 @@ HeavyBall always runs optimizer math in wide precision (`float32` / `float64`) w
 | Option | Footprint | Precision &amp; Behavior |
 | :--- | :---: | :--- |
 | `storage_dtype="float32"` | `4 B` / state | Full `float32` persistent state *(default)* |
-| `storage_dtype="bfloat16+16"` | `4 B` / state | Bit-exact `float32` split (`bf16` + 16-bit residual) |
-| `storage_dtype="bfloat16+8"` | `3 B` / state | 15-bit mantissa with deterministic stochastic rounding |
+| `storage_dtype="bfloat16+8"` | `3 B` / state | RTN `bf16` + signed `int8` residual (SR at bit 8, no double-rounding bias) |
 | `storage_dtype="bfloat16"` / `"float16"` | `2 B` / state | 16-bit state with deterministic stochastic rounding (`float16` clamps `±65504`) |
 | `master_weights=True` (`"bfloat16+16"`) | `+2 B` | Bit-exact `fp32` weight accumulation alongside live `bf16` weights (`state[p]["param.ecc"]`) |
-| `master_weights="bfloat16+8"` | `+1 B` | 15-bit weight accumulation alongside live `bf16` weights |
+| `master_weights="bfloat16+8"` | `+1 B` | Signed-RTN `bf16` + `int8` weight accumulation alongside live `bf16` weights |
 
 Counter-hashed deterministic stochastic rounding guarantees **zero replica drift** across HSDP/DDP and **placement-invariant** behavior across `DTensor` shards. `master_weights` works transparently with elementwise optimizers, `Modal` (`.eval()` / `.train()`), `SAM`, matrix optimizers, manifold retractions, and DCP resharding.
 
@@ -187,7 +186,9 @@ Optimizers are chains of composable transforms rather than copy-pasted class hie
 
 ### Modifiers, Constraints & Custom `@transform`
 
-Every optimizer accepts shared options (`caution`, `cautious_weight_decay`, `mars`, `palm`, `gradient_clipping`, `update_clipping`, `pre`, `post`) and composable constraints (`frob_ball`, `row_ball`, `row_sphere`, `spectral_ball`, `hyperball`, `oblique`, `spel`, `orthograd`):
+Every optimizer is compile-first (`fullgraph=True`, `dynamic=False`, `COMBO` kernels on) with `compile_mode="max-autotune-no-cudagraphs"` by default (fast GEMM-only autotuning, plus ATen GEMMs for `SNAT`); pass `compile_mode="default"` (or call `set_compile_mode` / `use_compile_mode`) for faster compilation.
+
+Every optimizer accepts shared options (`caution`, `cautious_weight_decay`, `mars`, `palm`, `gradient_clipping`, `update_clipping`, `pre`, `post`) and composable constraints/transforms (`frob_ball`, `row_ball`, `row_sphere`, `spectral_ball`, `hyperball`, `oblique`, `spel`, `orthograd`, `sign`, `graft_direction`, `l2_clip`, `rmsnorm_clip`, `trust_region_clip`, `a_law_compress`, `mu_law_compress`, `softsign_compress`). Former Cartesian-product presets are unified directly as flags and hooks: `LaProp(..., post=[sign])`, `LaProp(..., pre=[orthograd])`, `LaProp(..., post=[orthograd])`, `SOAP(..., kl=True, transport_rms=True, kl_pinv=True)`, `SOLP/SOAPNAdam/SOAPAdEMAMix(..., transport_rms=True)`, and `KLShampoo(..., kl_pinv=True)`.
 
 ```python
 import torch
@@ -252,12 +253,13 @@ with heavyball.step_in_backward(opt):
 
 ### Analytical Backward Statistics (`TrueGrad` & `SNAT`)
 
-`observe` computes exact per-sample second moments (`TrueGrad`) and damped natural-gradient directions (`SNAT`) analytically from layer activations and output gradients — without materializing per-sample gradient tensors — both single-GPU and owner-sharded across FSDP2/HSDP (`distributed="global"`):
+`observe` computes exact per-sample second moments (`TrueGrad`) and damped natural-gradient directions (`SNAT`) analytically from layer activations and output gradients — without materializing per-sample gradient tensors — both single-GPU and owner-sharded across FSDP2/HSDP (`distributed="global"`). When `snat` (or `snat_abs_damping`) is set, `truegrad` defaults off unless `truegrad=True` is passed explicitly:
 
 ```python
 with heavyball.observe(model, truegrad=True, snat=0.1, snat_abs_damping=1e-4):
     opt = heavyball.AdamW(
-        heavyball.snat_param_groups(model, truegrad=True),  # routes supported layers; skips Embedding/custom cleanly
+        # Routes SNAT + second_moment=None on supported layers and TRUEGRAD on fallback layers (e.g. Embedding).
+        heavyball.snat_param_groups(model, truegrad=True),
         lr=1e-3,
         storage_dtype="bfloat16+8",
         master_weights=True,
@@ -273,19 +275,19 @@ with heavyball.observe(model, truegrad=True, snat=0.1, snat_abs_damping=1e-4):
 ## Catalog & Reference
 
 <details>
-<summary><b>Full catalog — 62 optimizers, wrappers, constraints, and utilities</b></summary>
+<summary><b>Full catalog — 52 optimizers, wrappers, constraints, and utilities</b></summary>
 
 <br>
 
 | Family | Exported from `heavyball` |
 | :--- | :--- |
-| **Elementwise &amp; Adaptive (19)** | `SGD`, `AdamW`, `AdamC`, `UnscaledAdamW`, `ADOPT`, `NAdam`, `AdEMAMix`, `RMSprop`, `LaProp`, `SignLaProp`, `OrthoLaProp`, `LaPropOrtho`, `Lion`, `SignSGD`, `HyperBallAdamW`, `SophiaG` (`HESSIAN`, `update_hessian()`), `ADana`, `DanaStarMK4`, `Adan` |
+| **Elementwise &amp; Adaptive (16)** | `SGD`, `AdamW`, `AdamC`, `UnscaledAdamW`, `ADOPT`, `NAdam`, `AdEMAMix`, `RMSprop`, `LaProp` (`post=[sign]`, `pre=[orthograd]`, `post=[orthograd]`), `Lion`, `SignSGD`, `HyperBallAdamW`, `SophiaG` (`HESSIAN`, `update_hessian()`), `ADana`, `DanaStarMK4`, `Adan` |
 | **Schedule-Free &amp; Modal (3)** | `SFAdamW`, `MSAM`, `MSAMLaProp` (`.train()` / `.eval()`) |
 | **Orthogonal, Muon, Scion &amp; Low-Rank (14)** | `Muon`, `MuonH`, `MuonAdamW`, `MuonLaProp`, `AdaMuon`, `NorMuon`, `PolarGrad`, `Scion`, `Aurora`, `Dion`, `Dion2`, `Dion3`, `SinkGD`, `APOLLO` |
-| **SOAP, KL-SOAP, Shampoo &amp; SPlus (15)** | `SOAP`, `KLSOAP`, `HeavySOAP`, `HeavyKLSOAP`, `SOLP`, `HeavySOLP`, `SOAPNAdam`, `HeavySOAPNAdam`, `SOAPAdEMAMix`, `HeavySOAPAdEMAMix`, `KLShampoo`, `HeavyKLShampoo`, `Shampoo`, `OnlineKLShampoo`, `SPlus` |
+| **SOAP, KL-SOAP, Shampoo &amp; SPlus (8)** | `SOAP` (`kl`, `transport_rms`, `kl_pinv`), `SOLP` (`transport_rms`), `SOAPNAdam` (`transport_rms`), `SOAPAdEMAMix` (`transport_rms`), `KLShampoo` (`kl_pinv`), `Shampoo`, `OnlineKLShampoo`, `SPlus` |
 | **PSGD, LATHER, SUDS &amp; Manifolds (11)** | `PSGDKron`, `PSGDPRO`, `QSGD`, `PSGDNS4`, `PSGDQuad`, `PSGDLRA`, `LATHER`, `SUDSAdamW`, `Oblique`, `SpEL`, `Mano` |
-| **Wrappers &amp; Utilities** | `SAM`, `SplitOpt`, `Optimizer`, `step_in_backward`, `observe`, `attach`, `snat_param_groups`, `truegrad_param_groups`, `TRUEGRAD`, `SNAT_KEY`, `pause_observation`, `transform` |
-| **Constraints &amp; Transforms** | `frob_ball`, `row_ball`, `row_sphere`, `spectral_ball`, `hyperball`, `oblique`, `spel`, `orthograd`, `cautious_wd`, `amp_clip`, `online_ema`, `relative_update`, `sign`, `grafted`, `polar_express` |
+| **Wrappers &amp; Utilities** | `SAM`, `SplitOpt`, `Optimizer`, `StateSlot`, `step_in_backward`, `observe`, `attach`, `snat_param_groups`, `truegrad_param_groups`, `TRUEGRAD`, `SNAT_KEY`, `Factor`, `OuterFactor`, `ConvFactor`, `GatherFactor`, `SingleFactor`, `pause_observation`, `transform`, `get_compile_mode`, `set_compile_mode`, `use_compile_mode` |
+| **Constraints &amp; Transforms** | `frob_ball`, `row_ball`, `row_sphere`, `spectral_ball`, `hyperball`, `oblique`, `spel`, `orthograd`, `cautious_wd`, `amp_clip`, `l2_clip`, `rmsnorm_clip`, `trust_region_clip`, `a_law_compress`, `mu_law_compress`, `softsign_compress`, `online_ema`, `relative_update`, `sign`, `graft_direction`, `grafted`, `polar_express` |
 
 </details>
 
@@ -317,7 +319,7 @@ Released under the [BSD-2-Clause License](https://github.com/HomebrewML/HeavyBal
 @software{nestler2026heavyball,
   author  = {Nestler, Lucas and {HomebrewML contributors}},
   title   = {HeavyBall},
-  version = {4.0.2},
+  version = {4.0.3},
   year    = {2026},
   url     = {https://github.com/HomebrewML/HeavyBall},
   license = {BSD-2-Clause}

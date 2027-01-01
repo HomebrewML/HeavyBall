@@ -44,7 +44,7 @@ def main():
             param.copy_(torch.arange(1, param.numel() + 1, device="cuda", dtype=torch.float64).view_as(param) / 16)
     reference = copy.deepcopy(model)
     fully_shard(model, mesh=init_device_mesh("cuda", mesh_shape, mesh_dim_names=names))
-    observer = heavyball.observe(model, snat=DAMPING, distributed="local", loss_reduction="sum")
+    observer = heavyball.observe(model, truegrad=True, snat=DAMPING, distributed="local", loss_reduction="sum")
     optimizer = heavyball.SGD(model.parameters(), lr=LR, beta=0.0, weight_decay=0, gradient=heavyball.SNAT_KEY)
     results = []
 

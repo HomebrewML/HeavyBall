@@ -24,6 +24,8 @@ from heavyball import (
     SNAT_KEY,
     TRUEGRAD,
     Optimizer,
+    SingleFactor,
+    StateSlot,
     StatKey,
     TrueGrad,
     attach,
@@ -163,7 +165,6 @@ def test_init_state_all_storage_and_master_weights() -> None:
         ("float32", torch.float32, False),
         ("bfloat16", torch.bfloat16, False),
         ("bfloat16+8", torch.bfloat16, False),
-        ("bfloat16+16", torch.bfloat16, False),
         ("float16", torch.float16, False),
         ("bfloat16+8", torch.bfloat16, True),
         ("bfloat16+8", torch.bfloat16, "bfloat16+8"),
@@ -198,14 +199,7 @@ def test_init_state_all_storage_and_master_weights() -> None:
             else:
                 mw_ok = all("param.ecc" not in opt.state[p] for p in params)
             ecc_dt_ok = True
-            if storage == "bfloat16+16":
-                ecc_dt_ok = all(
-                    v.dtype is torch.uint8 and v.shape[-1] == 2
-                    for p in params
-                    for k, v in opt.state[p].items()
-                    if k.endswith(".ecc") and k != "param.ecc"
-                )
-            elif storage == "bfloat16+8":
+            if storage == "bfloat16+8":
                 ecc_dt_ok = all(
                     v.dtype is torch.int8
                     for p in params
@@ -366,8 +360,7 @@ def test_truegrad_and_snat_all_modules() -> None:
             bad_damps += 1
     check("SNAT rejects zero total damping and negative damping", bad_damps == 3)
 
-    # Validate snat_param_groups splits Embedding cleanly, keeps tied Embedding+Linear in SNAT group,
-    # and observe(..., snat_abs_damping=...) forwards abs_damping cleanly.
+    # Validate snat_param_groups excludes Embedding and tied Embedding+Linear (keeping full param.grad).
     class RoutingNet(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -389,9 +382,10 @@ def test_truegrad_and_snat_all_modules() -> None:
         and id(rnet.emb.weight) not in snat_ids
         and id(rnet.lin.weight) in snat_ids
         and id(rnet.lin.bias) in snat_ids
-        and id(rnet.tied_emb.weight) in snat_ids
+        and id(rnet.tied_emb.weight) in other_ids
+        and id(rnet.tied_emb.weight) not in snat_ids
     )
-    check("snat_param_groups excludes untied Embedding and includes Linear + tied head", routing_ok)
+    check("snat_param_groups excludes untied and tied Embedding, includes Linear", routing_ok)
 
     # Verify max_samples guard fails loudly before Gram allocation.
     lin = nn.Linear(4, 4, device=DEVICE, dtype=torch.float64)
@@ -447,7 +441,7 @@ def test_tied_and_custom_module_handlers() -> None:
         yield leaves["scale"], ((dw * iw).square().sum(0), int(dw.shape[0]))
 
     def sn_ss(mod, leaves, inp, d, scaler):
-        yield leaves["scale"], ("single", d.double() * inp.double())
+        yield leaves["scale"], SingleFactor(d.double() * inp.double())
 
     tg_prod = TrueGrad()
     sn_prod = SNAT(0.125)
@@ -474,6 +468,7 @@ def test_custom_research_producer_and_graft() -> None:
     class GradVarProducer:
         key = GRAD_VAR
         module_types = (nn.Linear,)
+        accumulates = True
 
         def capture(self, module, args, output):
             return args[0].detach()
@@ -630,13 +625,13 @@ def test_extensibility_features() -> None:
         o_s2.step()
     check("SOAP(..., inner=laprop) matches SOLP", close(p4, p4_ref, 1e-12))
 
-    # 5. Custom transport & wide declared on inner transform inside HeavySOAP.
+    # 5. Custom transport & wide declared via StateSlot on inner transform inside SOAP(..., transport_rms=True).
     @transform(
-        "my_m",
-        "my_r",
+        (
+            StateSlot("my_m", wide=True, transport="linear"),
+            StateSlot("my_r", transport="rms"),
+        ),
         hyper=lambda g: {**decay_cells("omb_c", 0.5)},
-        transport={"my_m": "linear", "my_r": "rms"},
-        wide=("my_m",),
     )
     def custom_inner(u, leaf, state, cells):
         m = state["my_m"].lerp(u, 0.5)
@@ -646,12 +641,14 @@ def test_extensibility_features() -> None:
         return m / r.clamp_min(1e-6)
 
     p5 = nn.Parameter(torch.randn(4, 3, device=DEVICE, dtype=torch.float64))
-    o_hcustom = heavyball.HeavySOAP([p5], inner=custom_inner, lr=0.02, precondition_frequency=1, eps=1e-6)
+    o_hcustom = heavyball.SOAP(
+        [p5], inner=custom_inner, transport_rms=True, lr=0.02, precondition_frequency=1, eps=1e-6
+    )
     for _ in range(4):
         p5.grad = torch.randn(4, 3, device=DEVICE, dtype=torch.float64)
         o_hcustom.step()
     check(
-        "HeavySOAP transports custom inner linear/rms state keys",
+        "SOAP(transport_rms=True) transports custom inner linear/rms StateSlots",
         torch.isfinite(p5).all().item() and "my_m" in o_hcustom.state[p5] and "my_r" in o_hcustom.state[p5],
     )
 
@@ -828,9 +825,9 @@ def test_ergonomics_grad_release_and_fast_path_stats() -> None:
     removed_hooks = len(handle.handles)
     check("observe() context manager removes hooks on exit", active_hooks > 0 and removed_hooks == 0)
 
-    # Fast path works WITH stats (TrueGrad + SNAT) and releases grad & stat refs even on exception.
+    # Fast path works WITH stats (TrueGrad + SNAT, grafted) and releases grad & stat refs even on exception.
     m2 = nn.Sequential(nn.Linear(8, 6, device=DEVICE), nn.Linear(6, 4, device=DEVICE))
-    opt2 = heavyball.AdamW(m2.parameters(), lr=1e-2, gradient=SNAT_KEY, second_moment=TRUEGRAD)
+    opt2 = heavyball.AdamW(m2.parameters(), lr=1e-2, gradient=SNAT_KEY, second_moment=TRUEGRAD, graft=True)
     with heavyball.observe(m2, truegrad=True, snat=0.1):
         for step_idx in range(3):
             m2(torch.randn(4, 8, device=DEVICE)).square().mean().backward()
@@ -838,7 +835,7 @@ def test_ergonomics_grad_release_and_fast_path_stats() -> None:
             refs += [weakref.ref(p.snat) for p in m2.parameters()]
             refs += [weakref.ref(p.sum_grad_squared) for p in m2.parameters()]
             opt2.step()
-            cached_hit = opt2._last_step is not None
+            cached_hit = bool(opt2._plans)
             opt2.zero_grad(set_to_none=True)
             gc.collect()
             alive = sum(r() is not None for r in refs)
@@ -875,7 +872,7 @@ def test_precision_audit_regressions() -> None:
     from heavyball.tests.bench_stats import ConvStack, DualNormModel, TransformerStack
 
     torch.manual_seed(101)
-    # 1. Batched whole-leaf chains with parameter=True (orthograd hook on MuonAdamW / SOAP).
+    # 1. Batched whole-leaf chains with reads_param=True (orthograd hook on MuonAdamW / SOAP).
     for cls, extra in ((heavyball.MuonAdamW, {}), (heavyball.SOAP, {"precondition_frequency": 1})):
         shapes = [(6, 4)] * 4
         starts = [torch.randn(s, device=DEVICE, dtype=torch.float64) * 0.5 for s in shapes]
@@ -893,7 +890,7 @@ def test_precision_audit_regressions() -> None:
                 o.step()
         gap = max((p - q).abs().max().item() for p, q in zip(bp, sp))
         check(
-            f"batched {cls.__name__} with parameter=True orthograd matches single-leaf",
+            f"batched {cls.__name__} with reads_param=True orthograd matches single-leaf",
             gap <= 1e-11,
             f"max_gap={gap:.3e}",
         )
@@ -1125,7 +1122,7 @@ def test_precision_audit_regressions() -> None:
     check("loud ValueError guards (float64 narrow, PSGD args, SignSGD mars)", len(bad_guards) == 7, f"{bad_guards}")
 
     # 9. Public promote/store exports work in a custom @transform with bfloat16+8 whole-leaf batching.
-    @transform("m", whole=True)
+    @transform(("m",), whole=True)
     def custom_ema(u, leaf, state, cells):
         m = heavyball.promote(state["m"]).lerp(u, 0.5)
         heavyball.store(state["m"], m)
@@ -1176,7 +1173,7 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
         ((ref_model(x_all) * w_all).sum() / sum(sizes)).backward()
     ref_tg = [p.sum_grad_squared.detach().clone() for p in ref_model.parameters()]
     ref_sn = [p.snat.detach().clone() for p in ref_model.parameters()]
-    ref_opt = heavyball.AdamW(ref_model.parameters(), lr=0.05, gradient=SNAT_KEY, second_moment=TRUEGRAD)
+    ref_opt = heavyball.AdamW(ref_model.parameters(), lr=0.05, gradient=SNAT_KEY, second_moment=TRUEGRAD, graft=True)
     ref_opt.step()
     ref_after = [p.detach().clone() for p in ref_model.parameters()]
 
@@ -1214,7 +1211,7 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
     counts_t = torch.tensor(local_counts, dtype=torch.int64, device=DEVICE)
     dist.all_reduce(counts_t, op=dist.ReduceOp.SUM)
     once_ok = all(int(c.item()) == 1 for c in counts_t)
-    opt = heavyball.AdamW(model.parameters(), lr=0.05, gradient=SNAT_KEY, second_moment=TRUEGRAD)
+    opt = heavyball.AdamW(model.parameters(), lr=0.05, gradient=SNAT_KEY, second_moment=TRUEGRAD, graft=True)
     counters.clear()
     opt.step()
     breaks = len(counters["graph_break"])
@@ -1321,7 +1318,7 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
         dist.all_gather(g_list, owners_t, group=mesh.get_group(1))
         mixed_ok = all(torch.equal(g_list[0], item) for item in g_list) and mix_opt._owners[id(rep_dt)] == r
 
-    # FSDP2/HSDP whole-leaf chain with parameter=True (orthograd): 4 leaves (unbatched) and 8 leaves (batched).
+    # FSDP2/HSDP whole-leaf chain with reads_param=True (orthograd): 4 leaves (unbatched) and 8 leaves (batched).
     from heavyball.elementwise import orthograd
 
     og_ok = True
@@ -1445,7 +1442,7 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
         )
         check(f"mesh {mesh_shape} global SNAT max_samples raises on all ranks cleanly", bool(flags[3].item()))
         check(
-            f"mesh {mesh_shape} AdamW(SNAT_KEY, TRUEGRAD) step == global batch 12 (0 graph breaks)",
+            f"mesh {mesh_shape} AdamW(SNAT_KEY, TRUEGRAD, graft=True) step == global batch 12 (0 graph breaks)",
             bool(flags[4].item()),
             f"breaks={breaks}",
         )
@@ -1455,7 +1452,7 @@ def run_mesh(mesh_shape: tuple[int, ...]) -> None:
         check(f"mesh {mesh_shape} global SNAT raises on mismatched observed param sets", bool(flags[8].item()))
         check(f"mesh {mesh_shape} shard mode mixed replicated+sharded agrees on owners", bool(flags[9].item()))
         check(
-            f"mesh {mesh_shape} whole-leaf parameter=True orthograd (unbatched+batched) matches single",
+            f"mesh {mesh_shape} whole-leaf reads_param=True orthograd (unbatched+batched) matches single",
             bool(flags[10].item()),
         )
         check(

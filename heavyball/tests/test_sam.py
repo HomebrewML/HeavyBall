@@ -112,7 +112,9 @@ def backend(adaptive, gradient, truegrad, normalizer="global"):
     options = dict(lr=LR, weight_decay=0.03125)
     if truegrad:
         options.update(betas=(0.5, 0.75), eps=1e-8)
-        inner = heavyball.AdamW(net.parameters(), **options, gradient=gradient, second_moment=heavyball.TRUEGRAD)
+        inner = heavyball.AdamW(
+            net.parameters(), **options, gradient=gradient, second_moment=heavyball.TRUEGRAD, graft=True
+        )
         reference = TGAdamW([control], **{**options, "betas": (0.5, 0.75, 0.75)}, graft=True)
     else:
         inner = heavyball.SGD(net.parameters(), **options, beta=0.0, gradient=gradient)
@@ -122,7 +124,7 @@ def backend(adaptive, gradient, truegrad, normalizer="global"):
     control.grad.copy_(selected)
     control.sum_grad_squared = statistic
     reference.step()
-    observer = heavyball.observe(net, snat=DAMPING, distributed="local", loss_reduction="sum")
+    observer = heavyball.observe(net, truegrad=True, snat=DAMPING, distributed="local", loss_reduction="sum")
     sam = heavyball.SAM(inner, ball=BALL, adaptive=adaptive, normalizer=normalizer)
     calls, captures = [], []
 
@@ -150,7 +152,7 @@ def backend(adaptive, gradient, truegrad, normalizer="global"):
 
 def failure(warm, after_backward):
     net, x = model(), inputs()
-    observer = heavyball.observe(net, snat=DAMPING, distributed="local", loss_reduction="sum")
+    observer = heavyball.observe(net, truegrad=True, snat=DAMPING, distributed="local", loss_reduction="sum")
     inner = heavyball.SGD(net.parameters(), lr=LR, beta=0.5, gradient=heavyball.SNAT_KEY)
     sam = heavyball.SAM(inner, ball=BALL)
 
